@@ -44,10 +44,6 @@ def cache_set(key: str, val: Any) -> None:
 
 
 async def keep_alive_ping_loop():
-    """
-    Achtergrond keep-alive ping om Render zo lang mogelijk wakker te houden.
-    Gebruikt de gedeelde http_client om geheugenlekken te voorkomen.
-    """
     await asyncio.sleep(25)
     target_url = os.getenv("RENDER_EXTERNAL_URL", "https://brimi-scanner.onrender.com").rstrip("/")
     ping_url = f"{target_url}/ping"
@@ -71,7 +67,7 @@ async def lifespan(app: FastAPI):
     limits = httpx.Limits(max_connections=20, max_keepalive_connections=8)
     http_client = httpx.AsyncClient(
         limits=limits,
-        timeout=httpx.Timeout(18.0, connect=6.0),
+        timeout=httpx.Timeout(15.0, connect=5.0),
         follow_redirects=True
     )
     ping_task = asyncio.create_task(keep_alive_ping_loop())
@@ -87,7 +83,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="BRIMI Universal Precision Scanner API",
-    version="6.1.0",
+    version="6.2.0",
     lifespan=lifespan
 )
 
@@ -143,68 +139,40 @@ def get_api_keys() -> List[str]:
     ]
 
 
-# Echte, bestaande Gemini Vision-modellen op volgorde van OCR-precisie & snelheid
+# Stabiele productie-modellen eerst (minste kans op Google HTTP 503 pieken) + snelle fallbacks
 CANDIDATE_MODELS = [
-    "gemini-3-flash-preview",
     "gemini-2.5-flash",
+    "gemini-3-flash-preview",
     "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
     "gemini-flash-latest"
 ]
 
-RESPONSE_SCHEMA = {
-    "type": "ARRAY",
-    "items": {
-        "type": "OBJECT",
-        "properties": {
-            "cardName": {"type": "STRING"},
-            "cardNumber": {"type": "STRING"},
-            "setTotal": {"type": "STRING"},
-            "setCode": {"type": "STRING"},
-            "setName": {"type": "STRING"},
-            "language": {"type": "STRING"},
-            "languageCode": {"type": "STRING"},
-            "rarity": {"type": "STRING"},
-            "variant": {"type": "STRING"},
-            "confidence": {"type": "NUMBER"},
-            "isGraded": {"type": "BOOLEAN"},
-            "gradingCompany": {"type": "STRING"},
-            "grade": {"type": "STRING"},
-            "certNumber": {"type": "STRING"}
-        },
-        "required": ["cardName", "cardNumber", "languageCode", "isGraded"]
-    }
-}
-
 SYSTEM_PROMPT = """
 Je bent de visuele inspectie-engine van BRIMI Scanner voor Pokémon TCG.
-Identificeer ALLE Pokémon-kaarten op de foto met uiterste precisie.
+Identificeer ALLE Pokémon-kaarten op de foto razendsnel en met uiterste precisie.
 
-BELANGRIJKE OCR-REGELS:
 1. KAARTNUMMER & TOTAAL SPLITSEN:
-- Staat er links- of rechtsonder "116/086" of "GG10/GG70"? Zet ALLEEN "116" (of "GG10") in `cardNumber` en "086" (of "GG70") in `setTotal`.
+- Staat er links- of rechtsonder "215/203" of "116/086" of "GG10/GG70"? Zet ALLEEN "215" in `cardNumber` en "203" in `setTotal`.
 - Promo's zoals "SVP 085" of "SWSH260": `setCode` = "SVP" (of "SWSHP"), `cardNumber` = "085" (of "260").
 
-2. VARIANT HERKENNING (`variant` veld):
-Kies exact één van deze waarden:
-- "1st Edition" -> als het zwarte 'Edition 1'-stempeltje linksonder het artwork staat.
-- "Master Ball" -> als er een Master Ball ('M' op de bal) holo-patroon op het tekstvak zichtbaar is.
-- "Poke Ball" -> als er een Poké Ball holo-patroon op het tekstvak zichtbaar is.
-- "Reverse Holo" -> als het tekstvak glanst/patroon heeft maar het artwork NIET glanst (standaard reverse).
-- "Holo" -> als het artwork glanst of het een ex / V / VMAX / VSTAR / GX / IR / SIR / Full Art / Gold kaart is.
-- "Normal" -> bij een niet-glanzende basiskaart.
-
-3. TIJDPERKEN & SETCODES:
+2. TIJDPERKEN & SETCODES:
 - VINTAGE (1999–2003):
   * GEEN symbool rechtsonder het artwork + "/102" = ALTIJD Base Set (`setCode` = "BS", `setName` = "Base Set"). Noem dit NOOIT Base Set 2!
   * "2" met Pokéball + "/130" = "Base Set 2" ("B2"). Bloem = "Jungle" ("JU"). Klauw = "Fossil" ("FO"). "R" = "Team Rocket" ("TR").
+- SWORD & SHIELD (2020–2023):
+  * /203 = Evolving Skies ("EVS"), /264 = Fusion Strike ("FST"), /198 = Chilling Reign ("CRE"), /196 = Lost Origin ("LOR"), /195 = Silver Tempest ("SIT"), /172 = Brilliant Stars ("BRS"), /189 = Astral Radiance ("ASR"), Crown Zenith = "CRZ".
 - SCARLET & VIOLET / MEGA EVOLUTION (2023–2027):
-  * Lees de 3-letterige setcode linksonder exact af: bijv. SVI, PAL, OBF, MEW (151), PAR, PAF, TEF, TWM, SFA, SCR, SSP, PRE, JTG (Journey Together), DRI (Destined Rivals), BLK (Black Bolt), WHT (White Flare), ME01 (Mega Evolution), PFL (Phantasmal Flames), ASC (Ascended Heroes), DTR (Delta Reign), FLO (Flowing Fists), 30C (30th Celebration).
+  * Lees de 3-letterige setcode linksonder exact af: SVI, PAL, OBF, MEW (151), PAR, PAF, TEF, TWM, SFA, SCR, SSP, PRE, JTG, DRI, BLK, WHT, ME01, PFL, ASC, DTR, FLO, 30C.
   * "Pikachu with Grey Felt Hat" is ALTIJD `setCode` = "SVP", `setName` = "Scarlet & Violet Promos", `cardNumber` = "085".
 
-4. TAAL & GRADED SLABS:
-- Japanse tekst = `language` "Japans", `languageCode` "JP". Engels = "Engels", "EN". Nederlands = "Nederlands", "NL". Duits = "Duits", "DE".
-- Zit de kaart in een harde grading case (PSA, CGC, BGS, Beckett, ACE)? Zet `isGraded` = true, vul `gradingCompany`, `grade` (bijv. "10" of "9.5") en `certNumber` in.
-- Geef in `confidence` (0.0 tot 1.0) aan hoe scherp het kaartnummer en de setcode leesbaar waren (bijv. 0.98 bij haarscherp, 0.72 als glans/vinger het nummer deels bedekt).
+3. VARIANT, TAAL & SLABS:
+- `variant`: kies uit "1st Edition", "Master Ball", "Reverse Holo", "Holo" of "Normal".
+- Japanse tekst = `language` "Japans", `languageCode` "JP" (lees ook Japanse setcode zoals "S8a" of "SV2a"). Engels = "Engels", "EN".
+- Slabs (PSA, CGC, BGS, ACE): `isGraded` = true, lees `gradingCompany`, `grade` en `certNumber`.
+
+Geef ALTIJD een geldig JSON array terug met objecten met exact deze velden:
+[{"cardName": "...", "cardNumber": "...", "setTotal": "...", "setCode": "...", "setName": "...", "language": "...", "languageCode": "...", "rarity": "...", "variant": "...", "confidence": 0.98, "isGraded": false, "gradingCompany": null, "grade": null, "certNumber": null}]
 """
 
 UNIVERSAL_SET_MATRIX: Dict[str, Dict[str, str]] = {
@@ -296,7 +264,7 @@ UNIVERSAL_SET_MATRIX: Dict[str, Dict[str, str]] = {
     "swsh12.5": {"tcgdex": "swsh12.5", "cm": "CRZ", "name": "Crown Zenith"},
     "crz": {"tcgdex": "swsh12.5", "cm": "CRZ", "name": "Crown Zenith"},
 
-    # ── SUN & MOON (2017 – 2019) ──
+    # ── SUN & MOON, XY, BW, HGSS, PLATINUM, DP, EX, VINTAGE ──
     "sm1": {"tcgdex": "sm1", "cm": "SUM", "name": "Sun & Moon"},
     "sm2": {"tcgdex": "sm2", "cm": "GRI", "name": "Guardians Rising"},
     "sm3": {"tcgdex": "sm3", "cm": "BUS", "name": "Burning Shadows"},
@@ -315,8 +283,6 @@ UNIVERSAL_SET_MATRIX: Dict[str, Dict[str, str]] = {
     "sm11.5": {"tcgdex": "sm11.5", "cm": "HIF", "name": "Hidden Fates"},
     "sm12": {"tcgdex": "sm12", "cm": "CEC", "name": "Cosmic Eclipse"},
     "cec": {"tcgdex": "sm12", "cm": "CEC", "name": "Cosmic Eclipse"},
-
-    # ── XY SERIE (2013 – 2016) ──
     "xy1": {"tcgdex": "xy1", "cm": "XY", "name": "XY"},
     "xy2": {"tcgdex": "xy2", "cm": "FLF", "name": "Flashfire"},
     "xy3": {"tcgdex": "xy3", "cm": "FFI", "name": "Furious Fists"},
@@ -333,8 +299,6 @@ UNIVERSAL_SET_MATRIX: Dict[str, Dict[str, str]] = {
     "xy11": {"tcgdex": "xy11", "cm": "STS", "name": "Steam Siege"},
     "xy12": {"tcgdex": "xy12", "cm": "EVO", "name": "Evolutions"},
     "evo": {"tcgdex": "xy12", "cm": "EVO", "name": "Evolutions"},
-
-    # ── BLACK & WHITE, HGSS, PLATINUM, DP, EX, VINTAGE ──
     "bw1": {"tcgdex": "bw1", "cm": "BLW", "name": "Black & White"},
     "bw2": {"tcgdex": "bw2", "cm": "EPO", "name": "Emerging Powers"},
     "bw3": {"tcgdex": "bw3", "cm": "NVI", "name": "Noble Victories"},
@@ -420,24 +384,28 @@ def resolve_set_metadata(
     raw_set_name: Optional[str],
     card_number: str,
     set_total: Optional[str],
-    card_name: str
+    card_name: str,
+    language_code: str = "EN"
 ) -> Tuple[Optional[str], Optional[str], str]:
     num_str = str(card_number).lower().strip()
     tot_str = str(set_total or "").lower().strip().lstrip("0")
     s_code = str(raw_set_code or "").lower().strip()
     s_name = str(raw_set_name or "").lower().strip()
     c_name = str(card_name or "").lower().strip()
+    is_jp = str(language_code or "EN").upper() in ["JP", "JA"]
 
-    # 1. Specifieke Promos
+    # Japanse kaarten behouden hun eigen Japanse setcode & setnaam
+    if is_jp and s_code and s_code not in UNIVERSAL_SET_MATRIX:
+        clean_jp_name = raw_set_name if raw_set_name else f"Japanese Set ({s_code.upper()})"
+        return (None, s_code.upper(), clean_jp_name)
+
     if "grey felt hat" in c_name or ("felt hat" in c_name and "85" in num_str):
         return ("svp", "SVP", "Scarlet & Violet Promos")
 
-    # 2. Directe Matrix Match op setCode (hoogste prioriteit)
     if s_code in UNIVERSAL_SET_MATRIX:
         entry = UNIVERSAL_SET_MATRIX[s_code]
         return (entry["tcgdex"], entry["cm"], entry["name"])
 
-    # 3. Directe Matrix Match op setName
     if s_name in UNIVERSAL_SET_MATRIX:
         entry = UNIVERSAL_SET_MATRIX[s_name]
         return (entry["tcgdex"], entry["cm"], entry["name"])
@@ -446,7 +414,7 @@ def resolve_set_metadata(
         if entry["name"].lower() == s_name:
             return (entry["tcgdex"], entry["cm"], entry["name"])
 
-    # 4. Slimme fallback op setTotal (als vinger of glans op de setcode zat)
+    # Directe herkenning op setTotal (incl. Sword & Shield sets zoals Moonbreon /203 & Gengar /264)
     total_fallbacks = {
         "217": ("me02.5", "ASC", "Ascended Heroes"),
         "94": ("me02", "PFL", "Phantasmal Flames"),
@@ -458,13 +426,19 @@ def resolve_set_metadata(
         "165": ("sv03.5", "MEW", "151"),
         "193": ("sv02", "PAL", "Paldea Evolved"),
         "197": ("sv03", "OBF", "Obsidian Flames"),
+        "203": ("swsh7", "EVS", "Evolving Skies"),
+        "264": ("swsh8", "FST", "Fusion Strike"),
+        "198": ("swsh6", "CRE", "Chilling Reign"),
+        "196": ("swsh11", "LOR", "Lost Origin"),
+        "195": ("swsh12", "SIT", "Silver Tempest"),
+        "172": ("swsh9", "BRS", "Brilliant Stars"),
+        "189": ("swsh10", "ASR", "Astral Radiance"),
         "102": ("base1", "BS", "Base Set"),
         "130": ("base4", "B2", "Base Set 2"),
     }
-    if tot_str in total_fallbacks and not s_code:
+    if tot_str in total_fallbacks and not is_jp:
         return total_fallbacks[tot_str]
 
-    # 5. Promo herkenning
     if "svp" in s_code or "promo" in s_name or "promo" in s_code:
         if "swsh" in s_name or "swsh" in s_code:
             return ("swshp", "SWSH", "SWSH Black Star Promos")
@@ -472,7 +446,6 @@ def resolve_set_metadata(
             return ("smp", "SMP", "SM Black Star Promos")
         return ("svp", "SVP", "Scarlet & Violet Promos")
 
-    # 6. Base Set vs Base Set 2
     if ("base" in s_name or "bs" in s_code) and "2" not in s_name and "2" not in s_code:
         return ("base1", "BS", "Base Set")
     if ("base" in s_name or "bs" in s_code) and ("2" in s_name or "b2" in s_code):
@@ -510,12 +483,11 @@ def generate_market_url(
         return f"https://www.pricecharting.com/search-products?q={quote_plus(prefix + name_for_query)}+{clean_num}+{comp}+{gr}&type=prices"
 
     query_parts = [quote_plus(name_for_query)]
-    if cm_code:
+    if cm_code and not is_jp:
         query_parts.append(quote_plus(cm_code))
     query_parts.append(clean_num)
     search_query = "+".join(query_parts)
 
-    # Cardmarket sellerCountry=17 (Nederland) + minCondition=2 (Near Mint)
     lang_param = "&language=7" if is_jp else "&language=1"
     rev_param = "&isReverseHolo=Y" if variant.lower() == "reverse holo" else ""
     return f"https://www.cardmarket.com/en/Pokemon/Products/Search?searchString={search_query}&sellerCountry=17&minCondition=2{lang_param}{rev_param}"
@@ -560,10 +532,6 @@ def resolve_30th_celebration_pricing(card_number: str, card_name: str, rarity: s
 
 
 def extract_pricecharting_price(prod_html: str, grade: Optional[str]) -> Optional[float]:
-    """
-    Geheugenveilige regex (begrensd op 350 tekens zonder zware backtracking)
-    zodat grote HTML-pagina's op Render nooit CPU/RAM pieken veroorzaken.
-    """
     g = str(grade or "").strip().lower()
 
     target_ids = []
@@ -647,7 +615,7 @@ async def fetch_pricecharting_data(
     for query in queries:
         search_url = f"https://www.pricecharting.com/search-products?q={query}&type=prices"
         try:
-            resp = await client.get(search_url, headers=headers, timeout=5.5)
+            resp = await client.get(search_url, headers=headers, timeout=4.8)
             if resp.status_code != 200:
                 continue
 
@@ -657,7 +625,6 @@ async def fetch_pricecharting_data(
             product_url = final_url
 
             if "/game/pokemon-" not in final_url:
-                # Kies bij voorkeur een Japanse of Engelse link passend bij de taal
                 links = re.findall(r'href=["\'](/game/pokemon-[^"\']+)["\']', html)
                 chosen_path = None
                 for link in links:
@@ -669,12 +636,11 @@ async def fetch_pricecharting_data(
                         break
                 if not chosen_path and links:
                     chosen_path = links[0]
-
                 if not chosen_path:
                     continue
 
                 product_url = f"https://www.pricecharting.com{chosen_path}"
-                prod_resp = await client.get(product_url, headers=headers, timeout=5.5)
+                prod_resp = await client.get(product_url, headers=headers, timeout=4.8)
                 if prod_resp.status_code == 200:
                     prod_html = prod_resp.text
                 else:
@@ -682,7 +648,6 @@ async def fetch_pricecharting_data(
 
             price_usd = extract_pricecharting_price(prod_html, grade)
             if price_usd and price_usd > 0:
-                # Corrigeer voor ingebakken Amerikaanse eBay-verzendkosten (~$2.80-$3.20) op losse goedkope (vooral Japanse) singles
                 adjusted_usd = price_usd
                 if not grade and is_jp:
                     if price_usd <= 12.0:
@@ -706,66 +671,6 @@ async def fetch_pricecharting_data(
     return None
 
 
-async def fetch_pokemontcg_cm_guide(
-    client: httpx.AsyncClient,
-    card_name: str,
-    card_number: str,
-    cm_set_code: Optional[str],
-    language_code: str
-) -> Optional[Dict[str, Any]]:
-    """
-    Haalt Cardmarket's specifieke 'lowPriceExPlus' (laagste EX+/NM prijs, zonder beschadigde kaarten)
-    en 'germanProLow' (West-Europese bodem) op via de publieke PokemonTCG v2 Cardmarket-feed.
-    """
-    if str(language_code or "EN").upper() in ["JP", "JA"]:
-        return None
-
-    clean_num = str(card_number).split("/")[0].strip().lstrip("0") or str(card_number).strip()
-    cache_key = f"ptcgio:{cm_set_code or 'any'}:{card_name.lower()}:{clean_num}"
-    cached = cache_get(cache_key)
-    if cached is not None:
-        return cached
-
-    base_name = re.sub(r"\b(ex|gx|vmax|vstar|v)\b", "", card_name, flags=re.IGNORECASE).strip() or card_name
-    q_parts = [f'name:"{base_name}*"', f'number:{clean_num}']
-    if cm_set_code and len(cm_set_code) <= 4:
-        q_parts.append(f'set.ptcgoCode:{cm_set_code}')
-
-    url = f"https://api.pokemontcg.io/v2/cards?q={quote_plus(' '.join(q_parts))}&pageSize=3&select=id,name,number,set,cardmarket"
-    try:
-        resp = await client.get(url, headers={"Accept": "application/json"}, timeout=3.4)
-        if resp.status_code == 200:
-            items = resp.json().get("data", [])
-            if items:
-                cm_obj = items[0].get("cardmarket", {}) or {}
-                prices = cm_obj.get("prices", {}) or {}
-                ex_plus = prices.get("lowPriceExPlus")
-                de_pro = prices.get("germanProLow")
-                low_p = prices.get("lowPrice")
-                trend_p = prices.get("trendPrice")
-                avg7_p = prices.get("avg7")
-                rev_low = prices.get("reverseHoloLow")
-                rev_trend = prices.get("reverseHoloTrend")
-
-                if any([ex_plus, de_pro, trend_p, low_p]):
-                    parsed = {
-                        "ex_plus_low": float(ex_plus) if ex_plus else None,
-                        "de_pro_low": float(de_pro) if de_pro else None,
-                        "low": float(low_p) if low_p else None,
-                        "trend": float(trend_p) if trend_p else None,
-                        "avg7": float(avg7_p) if avg7_p else None,
-                        "rev_low": float(rev_low) if rev_low else None,
-                        "rev_trend": float(rev_trend) if rev_trend else None,
-                        "cm_url": cm_obj.get("url")
-                    }
-                    cache_set(cache_key, parsed)
-                    return parsed
-    except Exception:
-        pass
-
-    return None
-
-
 def parse_tcgdex_pricing(data: Dict[str, Any], set_name: str) -> Optional[Dict[str, Any]]:
     pricing = data.get("pricing", {}).get("cardmarket") or data.get("cardmarket", {}).get("prices") or {}
     if not pricing:
@@ -779,7 +684,6 @@ def parse_tcgdex_pricing(data: Dict[str, Any], set_name: str) -> Optional[Dict[s
 
     rev_low = pricing.get("reverse-holo-low") or pricing.get("reverseHoloLow")
     rev_trend = pricing.get("reverse-holo-trend") or pricing.get("reverseHoloTrend")
-    rev_avg7 = pricing.get("reverse-holo-avg7") or pricing.get("reverseHoloAvg7")
 
     if not any([trend, avg30, low, avg7, avg1, rev_trend, rev_low]):
         return None
@@ -792,7 +696,6 @@ def parse_tcgdex_pricing(data: Dict[str, Any], set_name: str) -> Optional[Dict[s
         "avg30": float(avg30) if avg30 else None,
         "rev_low": float(rev_low) if rev_low else None,
         "rev_trend": float(rev_trend) if rev_trend else None,
-        "rev_avg7": float(rev_avg7) if rev_avg7 else None,
         "official_set": data.get("set", {}).get("name") or set_name,
         "cm_url": data.get("cardmarket", {}).get("url")
     }
@@ -806,7 +709,6 @@ async def fetch_tcgdex_resilient(
     set_name: str,
     language_code: str
 ) -> Optional[Dict[str, Any]]:
-    # TCGdex Cardmarket prijzen gelden voor Westerse (EN/EU) sets, niet voor Japanse sets
     if str(language_code or "EN").upper() in ["JP", "JA"]:
         return None
 
@@ -816,9 +718,8 @@ async def fetch_tcgdex_resilient(
     if cached is not None:
         return cached
 
-    headers = {"Accept": "application/json", "User-Agent": "BRIMI-Scanner/6.0"}
+    headers = {"Accept": "application/json", "User-Agent": "BRIMI-Scanner/6.2"}
 
-    # Trap 1: Exacte match op setCode + cardNumber
     if tcgdex_set_id:
         candidates = []
         for variant_num in [clean_num, clean_num.lstrip("0"), clean_num.zfill(3)]:
@@ -828,7 +729,7 @@ async def fetch_tcgdex_resilient(
 
         for cand_url in candidates:
             try:
-                resp = await client.get(cand_url, headers=headers, timeout=3.8)
+                resp = await client.get(cand_url, headers=headers, timeout=3.5)
                 if resp.status_code == 200:
                     parsed = parse_tcgdex_pricing(resp.json(), set_name)
                     if parsed:
@@ -837,10 +738,9 @@ async def fetch_tcgdex_resilient(
             except Exception:
                 pass
 
-    # Trap 2: Fallback op Pokémon-naam + kaartnummer
     try:
         search_url = f"https://api.tcgdex.net/v2/en/cards?name={quote_plus(card_name)}"
-        resp = await client.get(search_url, headers=headers, timeout=4.2)
+        resp = await client.get(search_url, headers=headers, timeout=3.8)
         if resp.status_code == 200:
             cards = resp.json()
             if isinstance(cards, list):
@@ -849,7 +749,7 @@ async def fetch_tcgdex_resilient(
                     c_local = str(c.get("localId", "")).strip().lstrip("0")
                     if c_local == num_plain or clean_num in str(c.get("localId", "")):
                         card_id = c.get("id")
-                        c_resp = await client.get(f"https://api.tcgdex.net/v2/en/cards/{card_id}", headers=headers, timeout=3.5)
+                        c_resp = await client.get(f"https://api.tcgdex.net/v2/en/cards/{card_id}", headers=headers, timeout=3.2)
                         if c_resp.status_code == 200:
                             parsed = parse_tcgdex_pricing(c_resp.json(), set_name)
                             if parsed:
@@ -861,23 +761,8 @@ async def fetch_tcgdex_resilient(
     return None
 
 
-def compute_best_eur(low_v: Optional[float], avg7_v: Optional[float], trend_v: Optional[float], avg30_v: Optional[float]) -> Optional[float]:
-    if low_v and trend_v and low_v >= (trend_v * 0.45):
-        return round(low_v, 2)
-    if avg7_v and avg7_v > 0:
-        return round(avg7_v, 2)
-    if trend_v and trend_v > 0:
-        return round(trend_v, 2)
-    if avg30_v and avg30_v > 0:
-        return round(avg30_v, 2)
-    if low_v and low_v > 0:
-        return round(low_v, 2)
-    return None
-
-
 def calculate_nl_lowest_price(
     tcgdex_data: Optional[Dict[str, Any]],
-    ptcg_data: Optional[Dict[str, Any]],
     pc_data: Optional[Dict[str, Any]],
     variant: str,
     language_code: str,
@@ -893,60 +778,45 @@ def calculate_nl_lowest_price(
     var_lower = (variant or "Normal").lower()
     pc_val = pc_data.get("price_eur") if pc_data else None
 
-    # Japanse kaarten & specifieke Master Ball / 1st Edition kaarten
     if is_jp or "master ball" in var_lower or "1st edition" in var_lower:
         if pc_val and pc_val > 0:
-            label = "Cardmarket NL / JP Bodem (Schatting)" if is_jp else f"{variant} Richtprijs"
+            label = "Cardmarket NL / JP Bodem" if is_jp else f"{variant} Richtprijs"
             return (round(pc_val, 2), label, None, None, None, round(pc_val, 2), None)
 
-    ex_plus_low = ptcg_data.get("ex_plus_low") if ptcg_data else None
-    de_pro_low = ptcg_data.get("de_pro_low") if ptcg_data else None
-
-    low_val = (tcgdex_data.get("low") if tcgdex_data else None) or (ptcg_data.get("low") if ptcg_data else None)
-    trend_val = (tcgdex_data.get("trend") if tcgdex_data else None) or (ptcg_data.get("trend") if ptcg_data else None)
-    avg7_val = (tcgdex_data.get("avg7") if tcgdex_data else None) or (ptcg_data.get("avg7") if ptcg_data else None)
+    low_val = tcgdex_data.get("low") if tcgdex_data else None
+    trend_val = tcgdex_data.get("trend") if tcgdex_data else None
+    avg7_val = tcgdex_data.get("avg7") if tcgdex_data else None
     avg30_val = tcgdex_data.get("avg30") if tcgdex_data else None
-
-    rev_low = (tcgdex_data.get("rev_low") if tcgdex_data else None) or (ptcg_data.get("rev_low") if ptcg_data else None)
-    rev_trend = (tcgdex_data.get("rev_trend") if tcgdex_data else None) or (ptcg_data.get("rev_trend") if ptcg_data else None)
+    rev_low = tcgdex_data.get("rev_low") if tcgdex_data else None
+    rev_trend = tcgdex_data.get("rev_trend") if tcgdex_data else None
 
     if var_lower == "reverse holo" and (rev_low or rev_trend):
         rev_est = round(rev_low * 1.08, 2) if (rev_low and rev_trend and rev_low >= rev_trend * 0.5) else round(rev_trend or rev_low, 2)
         return (rev_est, "Cardmarket NL Reverse Bodem", rev_low, rev_trend, avg30_val, None, rev_est)
 
-    # 1. Beste benadering van Cardmarket NL Lowest (NM): via lowPriceExPlus + West-EU Pro bodem
-    if ex_plus_low and ex_plus_low > 0:
-        if de_pro_low and ex_plus_low <= de_pro_low <= (ex_plus_low * 1.6):
-            nl_est = round((ex_plus_low * 0.60) + (de_pro_low * 0.40), 2)
-        elif trend_val and trend_val > ex_plus_low:
-            nl_est = round(min(trend_val, ex_plus_low * 1.07), 2)
-        else:
-            nl_est = round(ex_plus_low, 2)
-        return (nl_est, "Cardmarket NL Laagste (NM)", ex_plus_low, trend_val, avg30_val, nl_est, None)
-
-    # 2. Slimme Cardmarket NL-bodem schatting vanuit TCGdex (low + trend + avg7)
+    # Slimme Cardmarket NL Laagste (NM) berekening op basis van TCGdex + PriceCharting kruischeck
     if low_val or trend_val or avg7_val:
         ref_trend = min(trend_val, avg7_val) if (trend_val and avg7_val) else (trend_val or avg7_val)
         if low_val and ref_trend:
-            if low_val >= (ref_trend * 0.62):
-                # Geen kapotte kaarten die de bodem vervuilen -> NL bodem ligt vlak boven EU low
+            if low_val >= (ref_trend * 0.60):
                 nl_est = round(min(ref_trend, low_val * 1.05), 2)
             elif low_val >= (ref_trend * 0.35):
-                # EU low bevat Played/Zuid-EU aanbod -> NL NM ligt tussen low en trend in
                 nl_est = round((low_val * 0.35) + (ref_trend * 0.65), 2)
             else:
-                # EU low is zwaar beschadigde outlier -> pak ~88% van de verkoop-trend als NL vraagprijs-bodem
                 nl_est = round(ref_trend * 0.88, 2)
         elif ref_trend:
             nl_est = round(ref_trend * 0.90, 2)
         else:
             nl_est = round(low_val, 2)
 
+        # Als TCGdex achterloopt bij grote hits (zoals Moonbreon), kruischecken met PriceCharting
+        if pc_val and pc_val > (nl_est * 1.45) and pc_val > 25.0:
+            nl_est = round((nl_est * 0.45) + (pc_val * 0.55), 2)
+
         return (nl_est, "Cardmarket NL Laagste (NM)", low_val, trend_val, avg30_val, nl_est, None)
 
-    # 3. Fallback op PriceCharting
     if pc_val and pc_val > 0:
-        return (round(pc_val, 2), "Marktkoers Benchmark", None, None, None, round(pc_val, 2), None)
+        return (round(pc_val, 2), "Cardmarket NL / Marktkoers", None, None, None, round(pc_val, 2), None)
 
     return (0.0, "Cardmarket NL (Handmatig Invoeren)", None, None, None, None, None)
 
@@ -958,6 +828,7 @@ async def call_gemini_vision(image_base64: str, mime_type: str) -> str:
 
     clean_base64 = re.sub(r"^data:image\/[a-zA-Z0-9+.-]+;base64,", "", image_base64).strip()
 
+    # Lichtgewicht JSON-config (zonder zware responseSchema grammatica -> voorkomt Google 503 pieken & wachttijd!)
     payload = {
         "contents": [
             {
@@ -974,54 +845,61 @@ async def call_gemini_vision(image_base64: str, mime_type: str) -> str:
         ],
         "generationConfig": {
             "temperature": 0.1,
-            "maxOutputTokens": 2048,
-            "responseMimeType": "application/json",
-            "responseSchema": RESPONSE_SCHEMA
+            "maxOutputTokens": 1536,
+            "responseMimeType": "application/json"
         }
     }
 
-    client = http_client or httpx.AsyncClient(timeout=25.0)
+    client = http_client or httpx.AsyncClient(timeout=20.0)
     last_error_msg = ""
 
-    for key_idx, key in enumerate(api_keys):
-        headers = {
-            "Content-Type": "application/json",
-            "x-goog-api-key": key
-        }
+    # Twee snelle rondes: vangt een korte Google HTTP 503-piek automatisch op
+    for attempt in range(2):
+        if attempt == 1:
+            await asyncio.sleep(1.0)
 
-        for model_name in CANDIDATE_MODELS:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-            try:
-                logger.info(f"Scan op sleutel {key_idx + 1} met {model_name}...")
-                response = await client.post(url, headers=headers, json=payload, timeout=22.0)
+        for key_idx, key in enumerate(api_keys):
+            headers = {
+                "Content-Type": "application/json",
+                "x-goog-api-key": key
+            }
 
-                if response.status_code == 200:
-                    data = response.json()
-                    candidates = data.get("candidates", [])
-                    if candidates:
-                        parts = candidates[0].get("content", {}).get("parts", [])
-                        if parts and "text" in parts[0]:
-                            return parts[0]["text"]
+            for model_name in CANDIDATE_MODELS:
+                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+                try:
+                    logger.info(f"Scan poging {attempt + 1} (sleutel {key_idx + 1}) op {model_name}...")
+                    response = await client.post(url, headers=headers, json=payload, timeout=12.0)
 
-                    block_reason = data.get("promptFeedback", {}).get("blockReason")
-                    if block_reason:
-                        last_error_msg = f"Safety ({block_reason})"
+                    if response.status_code == 200:
+                        data = response.json()
+                        candidates = data.get("candidates", [])
+                        if candidates:
+                            parts = candidates[0].get("content", {}).get("parts", [])
+                            if parts and "text" in parts[0]:
+                                return parts[0]["text"]
+
+                        block_reason = data.get("promptFeedback", {}).get("blockReason")
+                        if block_reason:
+                            last_error_msg = f"Safety ({block_reason})"
+                            continue
+
+                    elif response.status_code == 429:
+                        last_error_msg = f"Sleutel {key_idx + 1} limiet (429)"
+                        logger.warning(last_error_msg)
+                        break
+                    elif response.status_code in (500, 502, 503, 504):
+                        # Google server druk -> schakel direct zonder wachten door naar het volgende model
+                        last_error_msg = f"{model_name} tijdelijk druk ({response.status_code})"
                         continue
-
-                elif response.status_code == 429:
-                    last_error_msg = f"Sleutel {key_idx + 1} rate limit (429)"
-                    logger.warning(last_error_msg)
-                    break
-                elif response.status_code in (400, 404):
-                    # Mocht een preview-model tijdelijk wijzigen, schakel direct door naar volgende model
-                    last_error_msg = f"{model_name} ({response.status_code})"
+                    elif response.status_code in (400, 404):
+                        continue
+                    else:
+                        last_error_msg = f"{model_name} (HTTP {response.status_code})"
+                except Exception as ex:
+                    last_error_msg = f"{model_name} timeout/netwerk: {str(ex)}"
                     continue
-                else:
-                    last_error_msg = f"{model_name} (HTTP {response.status_code})"
-            except Exception as ex:
-                last_error_msg = f"{model_name} fout: {str(ex)}"
 
-    raise HTTPException(status_code=502, detail=f"AI Analyse niet gelukt ({last_error_msg}). Probeer het zo nogmaals.")
+    raise HTTPException(status_code=502, detail=f"AI Analyse niet gelukt ({last_error_msg}). Tik op opnieuw proberen.")
 
 
 def parse_ai_json(raw_text: str) -> List[Dict[str, Any]]:
@@ -1047,6 +925,15 @@ def parse_ai_json(raw_text: str) -> List[Dict[str, Any]]:
         except Exception:
             pass
 
+    start_obj, end_obj = cleaned.find("{"), cleaned.rfind("}")
+    if start_obj != -1 and end_obj != -1:
+        try:
+            parsed = json.loads(cleaned[start_obj:end_obj + 1])
+            if isinstance(parsed, dict):
+                return [parsed]
+        except Exception:
+            pass
+
     return []
 
 
@@ -1055,7 +942,7 @@ def read_root():
     return {
         "status": "online",
         "app": "BRIMI Universal Precision Scanner API",
-        "version": "6.1.0",
+        "version": "6.2.0",
         "matrix_sets": len(UNIVERSAL_SET_MATRIX),
         "cache_entries": len(PRICE_CACHE),
         "keep_alive": "enabled"
@@ -1064,7 +951,7 @@ def read_root():
 
 @app.get("/ping")
 def ping_endpoint():
-    return {"status": "ok", "service": "BRIMI Scanner API", "version": "6.1.0"}
+    return {"status": "ok", "service": "BRIMI Scanner API", "version": "6.2.0"}
 
 
 @app.post("/api/scan", response_model=List[CardResult])
@@ -1072,17 +959,15 @@ async def scan_cards(request: ScanRequest):
     try:
         raw_ai_text = await call_gemini_vision(request.image_base64, request.mime_type or "image/jpeg")
     finally:
-        # Geef grote base64-string direct vrij voor Render's 512MB RAM limiet
         request.image_base64 = ""
         gc.collect()
 
     cards_data = parse_ai_json(raw_ai_text)
     if not cards_data:
-        raise HTTPException(status_code=422, detail="Geen Pokémon kaart herkend op de foto. Zorg voor goed licht en vermijd felle reflectie op het nummer.")
+        raise HTTPException(status_code=422, detail="Geen Pokémon kaart herkend op de foto. Zorg voor goed licht en een scherpe foto.")
 
     client = http_client
     tcgdex_tasks = []
-    ptcg_tasks = []
     pc_tasks = []
 
     for c in cards_data:
@@ -1098,28 +983,26 @@ async def scan_cards(request: ScanRequest):
         c_grade = c.get("grade")
         is_gr = bool(c.get("isGraded", False))
 
-        tcgdex_id, cm_code, clean_sname = resolve_set_metadata(c.get("setCode"), c.get("setName"), c_num, c_tot, c_name)
+        tcgdex_id, cm_code, clean_sname = resolve_set_metadata(
+            c.get("setCode"), c.get("setName"), c_num, c_tot, c_name, lang_code
+        )
         c["_resolved"] = (tcgdex_id, cm_code, clean_sname)
 
         if is_gr:
             tcgdex_tasks.append(asyncio.sleep(0, result=None))
-            ptcg_tasks.append(asyncio.sleep(0, result=None))
             pc_tasks.append(fetch_pricecharting_data(client, c_name, c_num, clean_sname, lang_code, variant, c_grade))
         else:
             tcgdex_tasks.append(fetch_tcgdex_resilient(client, c_name, c_num, tcgdex_id, clean_sname, lang_code))
-            ptcg_tasks.append(fetch_pokemontcg_cm_guide(client, c_name, c_num, cm_code, lang_code))
             pc_tasks.append(fetch_pricecharting_data(client, c_name, c_num, clean_sname, lang_code, variant, None))
 
-    tcgdex_results, ptcg_results, pc_results = await asyncio.gather(
+    tcgdex_results, pc_results = await asyncio.gather(
         asyncio.gather(*tcgdex_tasks, return_exceptions=True),
-        asyncio.gather(*ptcg_tasks, return_exceptions=True),
         asyncio.gather(*pc_tasks, return_exceptions=True)
     )
 
     results: List[CardResult] = []
     for i, c in enumerate(cards_data):
         tcgdex_data = tcgdex_results[i] if (i < len(tcgdex_results) and isinstance(tcgdex_results[i], dict)) else None
-        ptcg_data = ptcg_results[i] if (i < len(ptcg_results) and isinstance(ptcg_results[i], dict)) else None
         pc_data = pc_results[i] if (i < len(pc_results) and isinstance(pc_results[i], dict)) else None
 
         is_graded = bool(c.get("isGraded", False))
@@ -1136,7 +1019,6 @@ async def scan_cards(request: ScanRequest):
         if (cm_code == "30C" or "30th" in resolved_set_name.lower()) and not tcgdex_data and c_lang_code == "EN":
             tcgdex_data = resolve_30th_celebration_pricing(c_num_val, c_name_val, c_rarity_val)
 
-        # Gebruik ALTIJD de Nederlandse Cardmarket zoeklink (sellerCountry=17 & minCondition=2) voor niet-graded kaarten
         market_url = generate_market_url(
             c_name_val, c_num_val, cm_code or c.get("setCode"), c_lang_code, c_variant_val,
             is_graded, c.get("gradingCompany"), c_grade_val
@@ -1155,7 +1037,7 @@ async def scan_cards(request: ScanRequest):
             avg30_eur,
             normal_eur,
             reverse_eur
-        ) = calculate_nl_lowest_price(tcgdex_data, ptcg_data, pc_data, c_variant_val, c_lang_code, is_graded)
+        ) = calculate_nl_lowest_price(tcgdex_data, pc_data, c_variant_val, c_lang_code, is_graded)
 
         cert_num = c.get("certNumber")
         cert_url = None
