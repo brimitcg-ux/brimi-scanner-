@@ -150,6 +150,11 @@
                     </p>
                 </div>
             </div>
+
+            <div id="server-pill" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-brand-surface border border-brand-border text-[10px] font-bold text-brand-textMuted">
+                <span id="server-dot" class="w-2 h-2 rounded-full bg-amber-400 animate-pulse"></span>
+                <span id="server-text">Scanner wekken...</span>
+            </div>
         </header>
 
         <!-- Hero Kop -->
@@ -182,7 +187,7 @@
                             Maak een foto of kies uit bibliotheek
                         </p>
                         <p class="text-xs text-brand-textMuted font-medium">
-                            Herkent singles, stapels kaarten en slabs (PSA / CGC / BGS)
+                            Herkent singles, Reverse/Master Ball holo's, stapels en slabs
                         </p>
                     </div>
 
@@ -206,7 +211,7 @@
                     <i class="fa-solid fa-circle-notch fa-spin text-brand-mint"></i>
                     Foto optimaliseren...
                 </span>
-                <span class="text-brand-textMuted font-semibold">Live Analyse</span>
+                <span class="text-brand-textMuted font-semibold">Gemini 3 Vision</span>
             </div>
 
             <div class="w-full bg-[#040812] h-2 rounded-full overflow-hidden border border-brand-border">
@@ -214,7 +219,7 @@
             </div>
 
             <p id="status-subtitle" class="text-xs text-brand-textMuted font-medium">
-                Afbeelding klaarmaken voor AI herkenning...
+                Afbeelding comprimeren naar ~150 KB voor snelle upload...
             </p>
         </div>
 
@@ -276,9 +281,9 @@
                         <i class="fa-solid fa-bolt"></i>
                     </div>
                     <div class="space-y-1">
-                        <h4 class="text-sm font-extrabold text-white">Cardmarket NL Laagste Vraagprijs</h4>
+                        <h4 class="text-sm font-extrabold text-white">Cardmarket NL & Variant-Scheiding</h4>
                         <p class="text-xs text-brand-textMuted font-medium leading-relaxed">
-                            Berekent de actuele bodemprijs van Nederlandse aanbieders voor Near Mint Engelse kaarten.
+                            Onderscheidt direct Normaal, Reverse Holo, Master Ball en Japanse kaarten op actuele prijs.
                         </p>
                     </div>
                 </div>
@@ -311,7 +316,7 @@
 
         <!-- Footer -->
         <footer class="pt-6 pb-2 text-center text-xs text-brand-textMuted font-semibold">
-            <p>BRIMI Precision Scanner • Gebouwd voor verzamelaars</p>
+            <p>BRIMI Precision Scanner v6.0 • Gebouwd voor verzamelaars</p>
         </footer>
 
     </div>
@@ -320,7 +325,6 @@
         const API_BASE = "https://brimi-scanner.onrender.com";
 
         const fileInput = document.getElementById('file-input');
-        const dropZone = document.getElementById('drop-zone');
         const dropContent = document.getElementById('drop-content');
         const previewWrapper = document.getElementById('preview-wrapper');
         const imageDisplay = document.getElementById('image-display');
@@ -339,11 +343,27 @@
         const bulkWhatsappBtn = document.getElementById('bulk-whatsapp-btn');
         const bulkCopyBtn = document.getElementById('bulk-copy-btn');
         const resetBtn = document.getElementById('reset-btn');
+        const serverDot = document.getElementById('server-dot');
+        const serverText = document.getElementById('server-text');
 
         let currentCards = [];
         let lastProcessedBase64 = null;
 
-        fetch(`${API_BASE}/`, { method: 'GET', cache: 'no-store' }).catch(() => {});
+        // Wek de Render-server direct bij openen van de pagina en toon live status
+        async function warmUpServer() {
+            try {
+                const res = await fetch(`${API_BASE}/ping`, { method: 'GET', cache: 'no-store' });
+                if (res.ok) {
+                    serverDot.className = "w-2 h-2 rounded-full bg-brand-mint";
+                    serverText.textContent = "Scanner Klaar";
+                    serverText.className = "text-brand-mint";
+                }
+            } catch (e) {
+                serverDot.className = "w-2 h-2 rounded-full bg-amber-400";
+                serverText.textContent = "Stand-by";
+            }
+        }
+        warmUpServer();
 
         fileInput.addEventListener('change', (e) => {
             const file = e.target.files && e.target.files[0];
@@ -357,7 +377,7 @@
             retryBox.classList.add('hidden');
 
             statusTitle.innerHTML = `<i class="fa-solid fa-circle-notch fa-spin text-brand-mint"></i> Foto optimaliseren...`;
-            statusSubtitle.textContent = "Foto comprimeren voor snelle upload...";
+            statusSubtitle.textContent = "Verkleinen naar 1280px voor razendsnelle upload...";
             progressBar.style.width = "20%";
 
             const objectUrl = URL.createObjectURL(file);
@@ -369,7 +389,8 @@
                 const canvas = document.createElement('canvas');
                 let w = img.naturalWidth || img.width;
                 let h = img.naturalHeight || img.height;
-                const maxDim = 1400;
+                // Stap 1: 1280px max met 0.82 JPEG (~140 KB -> nul geheugencrashes op Render!)
+                const maxDim = 1280;
 
                 if (w > maxDim || h > maxDim) {
                     if (w > h) {
@@ -384,11 +405,17 @@
                 canvas.width = w;
                 canvas.height = h;
                 const ctx = canvas.getContext('2d');
+                ctx.imageSmoothingEnabled = true;
+                ctx.imageSmoothingQuality = 'high';
                 ctx.drawImage(img, 0, 0, w, h);
 
-                const compressed = canvas.toDataURL('image/jpeg', 0.85);
+                const compressed = canvas.toDataURL('image/jpeg', 0.82);
                 imageDisplay.src = compressed;
                 lastProcessedBase64 = compressed.split(',')[1];
+
+                // Geef canvas direct vrij uit mobiel RAM
+                canvas.width = 1;
+                canvas.height = 1;
 
                 executeScan(lastProcessedBase64);
             };
@@ -403,15 +430,25 @@
         });
 
         async function executeScan(base64Data) {
-            statusTitle.innerHTML = `<i class="fa-solid fa-circle-notch fa-spin text-brand-mint"></i> Kaart & Slab herkennen...`;
-            statusSubtitle.textContent = "AI identificeert kaartnummer, grader en setcode...";
+            statusTitle.innerHTML = `<i class="fa-solid fa-circle-notch fa-spin text-brand-mint"></i> Kaart, variant & set herkennen...`;
+            statusSubtitle.textContent = "Gemini 3 Vision leest kaartnummer, setcode en holo-variant...";
             progressBar.style.width = "50%";
 
-            const progressTimer = setTimeout(() => {
+            const priceTimer = setTimeout(() => {
                 statusTitle.innerHTML = `<i class="fa-solid fa-circle-notch fa-spin text-brand-mint"></i> Nederlandse bodemprijs ophalen...`;
                 statusSubtitle.textContent = "Cardmarket NL en PriceCharting benchmark raadplegen...";
-                progressBar.style.width = "85%";
-            }, 750);
+                progressBar.style.width = "82%";
+            }, 950);
+
+            // Vang Render Free cold-start (tot 50s na slaapstand) netjes op zonder valse foutmelding
+            const coldStartTimer = setTimeout(() => {
+                statusTitle.innerHTML = `<i class="fa-solid fa-bolt text-amber-400 animate-pulse"></i> Server wordt wakker gemaakt...`;
+                statusSubtitle.textContent = "Render start even op vanuit slaapstand (duurt eenmalig ~25 sec)...";
+                progressBar.style.width = "90%";
+            }, 6500);
+
+            const controller = new AbortController();
+            const fetchTimeout = setTimeout(() => controller.abort(), 65000);
 
             try {
                 const response = await fetch(`${API_BASE}/api/scan`, {
@@ -423,13 +460,20 @@
                     body: JSON.stringify({ 
                         image_base64: base64Data,
                         mime_type: "image/jpeg"
-                    })
+                    }),
+                    signal: controller.signal
                 });
 
-                clearTimeout(progressTimer);
+                clearTimeout(priceTimer);
+                clearTimeout(coldStartTimer);
+                clearTimeout(fetchTimeout);
+
+                serverDot.className = "w-2 h-2 rounded-full bg-brand-mint";
+                serverText.textContent = "Scanner Klaar";
+                serverText.className = "text-brand-mint";
 
                 if (!response.ok) {
-                    let errMsg = `Er kon geen verbinding tot stand worden gebracht.`;
+                    let errMsg = `Verbinding met de scanner niet gelukt.`;
                     try {
                         const parsed = await response.json();
                         if (parsed.detail) errMsg = parsed.detail;
@@ -448,11 +492,16 @@
                     scanningState.classList.add('hidden');
                     laserBeam.classList.add('hidden');
                     renderResults(data);
-                }, 200);
+                }, 180);
 
             } catch (error) {
-                clearTimeout(progressTimer);
-                showError("Scan Niet Voltooid", error.message || "Er kon geen verbinding tot stand worden gebracht. Tik op opnieuw proberen.");
+                clearTimeout(priceTimer);
+                clearTimeout(coldStartTimer);
+                clearTimeout(fetchTimeout);
+                const msg = error.name === 'AbortError'
+                    ? "De server deed er te lang over om wakker te worden. Tik op 'Opnieuw Proberen', nu reageert hij direct!"
+                    : (error.message || "Verbinding niet gelukt. Tik op opnieuw proberen.");
+                showError("Scan Niet Voltooid", msg);
             }
         }
 
@@ -492,7 +541,10 @@
                     language: c.language || 'Engels',
                     languageCode: c.languageCode || 'EN',
                     rarity: c.rarity || 'Normaal',
+                    variant: c.variant || 'Normal',
+                    confidence: typeof c.confidence === 'number' ? c.confidence : 0.95,
                     condition: c.condition || 'Near Mint (NM)',
+                    conditionFactor: 1.0,
                     isGraded: !!c.isGraded,
                     gradingCompany: c.gradingCompany || null,
                     grade: c.grade || null,
@@ -500,6 +552,8 @@
                     certUrl: c.certUrl || null,
                     basePriceNM: realPrice,
                     currentPrice: realPrice,
+                    normalPriceEUR: c.normalPriceEUR ? parseFloat(c.normalPriceEUR) : null,
+                    reversePriceEUR: c.reversePriceEUR ? parseFloat(c.reversePriceEUR) : null,
                     lowPriceEUR: c.lowPriceEUR ? parseFloat(c.lowPriceEUR) : null,
                     trendPriceEUR: c.trendPriceEUR ? parseFloat(c.trendPriceEUR) : null,
                     avg30EUR: c.avg30EUR ? parseFloat(c.avg30EUR) : null,
@@ -536,10 +590,24 @@
             const flag = getFlag(card.languageCode);
             const numLabel = card.setTotal ? `${card.number}/${card.setTotal}` : `${card.number}`;
             const setCodeLabel = card.setCode ? `${card.setCode} ` : '';
+            const variantLabel = (card.variant && card.variant !== 'Normal' && card.variant !== 'Holo') ? ` • ${card.variant}` : '';
             const certLine = (card.isGraded && card.certNumber) ? `\n🏷️ Certificaat: #${card.certNumber}` : '';
             const priceText = card.currentPrice > 0 ? `€ ${card.currentPrice.toFixed(2)}` : `Bieden / Nader overeen te komen`;
 
-            return `Hey community! 👋\n\nHierbij bied ik mijn kaart aan:\n\n🃏 ${card.name} (${setCodeLabel}${numLabel})\n📍 Serie: ${card.setName}\n🌐 Taal: ${flag} ${card.language}\n✨ Conditie: ${card.condition}${certLine}\n💶 Prijs: ${priceText}\n\nStuur gerust een berichtje bij interesse! 🤝`;
+            return `Hey community! 👋\n\nHierbij bied ik mijn kaart aan:\n\n🃏 ${card.name} (${setCodeLabel}${numLabel}${variantLabel})\n📍 Serie: ${card.setName}\n🌐 Taal: ${flag} ${card.language}\n✨ Conditie: ${card.condition}${certLine}\n💶 Prijs: ${priceText}\n\nStuur gerust een berichtje bij interesse! 🤝`;
+        }
+
+        function buildCardmarketUrl(card) {
+            if (card.isGraded) return card.marketUrl;
+            const isJp = ['JP', 'JA'].includes(String(card.languageCode).toUpperCase());
+            let q = card.name;
+            if (card.variant === 'Master Ball' && !q.toLowerCase().includes('master ball')) q += ' Master Ball';
+            if (card.variant === '1st Edition' && !q.toLowerCase().includes('1st')) q += ' 1st Edition';
+            const cleanNum = String(card.number).split('/')[0].replace(/^0+/, '') || card.number;
+            const setPart = (card.setCode && !isJp) ? `+${encodeURIComponent(card.setCode)}` : '';
+            const langParam = isJp ? '&language=7' : '&language=1';
+            const revParam = card.variant === 'Reverse Holo' ? '&isReverseHolo=Y' : '';
+            return `https://www.cardmarket.com/en/Pokemon/Products/Search?searchString=${encodeURIComponent(q)}${setPart}+${encodeURIComponent(cleanNum)}&sellerCountry=17&minCondition=2${langParam}${revParam}`;
         }
 
         function renderSingleCard(card) {
@@ -550,6 +618,47 @@
             const flag = getFlag(card.languageCode);
             const numLabel = card.setTotal ? `${card.number}/${card.setTotal}` : `${card.number}`;
             const headerCode = card.setCode ? `${card.setCode} ${numLabel}` : `#${numLabel}`;
+
+            // Stap 5: Twijfel-melding bij glans of lage leesbaarheid (< 0.85)
+            const lowConfidenceHTML = card.confidence < 0.85 ? `
+                <div class="bg-amber-500/10 border border-amber-500/30 rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-[11px]">
+                    <span class="text-amber-300 font-semibold">
+                        <i class="fa-solid fa-eye text-amber-400 mr-1"></i>Glans gedetecteerd — check even nummer of variant:
+                    </span>
+                    <button onclick="editCardDetails(${card.id})" class="text-amber-300 underline font-extrabold shrink-0">
+                        Pas aan
+                    </button>
+                </div>
+            ` : '';
+
+            // Stap 5: 1-Tik Variant Knoppen voor niet-graded kaarten
+            let variantHTML = '';
+            if (!card.isGraded) {
+                const variants = [
+                    { key: 'Normal', label: card.normalPriceEUR ? `Normaal (€${card.normalPriceEUR.toFixed(2)})` : 'Normaal / Holo' },
+                    { key: 'Reverse Holo', label: card.reversePriceEUR ? `Reverse (€${card.reversePriceEUR.toFixed(2)})` : 'Reverse Holo' },
+                    { key: 'Master Ball', label: 'Master Ball / 1st' }
+                ];
+                const activeKey = (card.variant === 'Reverse Holo')
+                    ? 'Reverse Holo'
+                    : (['Master Ball', '1st Edition'].includes(card.variant) ? 'Master Ball' : 'Normal');
+
+                variantHTML = `
+                    <div class="space-y-1.5">
+                        <div class="flex items-center justify-between text-[11px] font-bold text-brand-textMuted px-1">
+                            <span>Uitvoering / Variant:</span>
+                            <span id="var-label-${card.id}" class="text-brand-cyan">${card.variant}</span>
+                        </div>
+                        <div class="grid grid-cols-3 gap-2">
+                            ${variants.map(v => `
+                                <button onclick="setVariant(${card.id}, '${v.key}')" id="var-btn-${card.id}-${v.key.replace(/\s+/g, '')}" class="py-2 px-1.5 rounded-xl text-[11px] font-extrabold transition truncate ${activeKey === v.key ? 'bg-brand-cyan text-black' : 'bg-brand-surface border border-brand-border text-brand-textMuted hover:text-white'}">
+                                    ${v.label}
+                                </button>
+                            `).join('')}
+                        </div>
+                    </div>
+                `;
+            }
 
             let conditionHTML = '';
             if (card.isGraded) {
@@ -603,8 +712,7 @@
                 ? "text-amber-400 bg-amber-500/10 border-amber-500/30"
                 : (card.isGraded ? "text-amber-400 bg-amber-500/10 border-amber-500/20" : "text-brand-mint bg-brand-mint/10 border-brand-mint/30");
 
-            const priceTitle = card.isGraded ? 'Slab Koers' : (isManual ? 'Prijs Invoeren' : 'NL Laagste Vraagprijs');
-
+            const priceTitle = card.isGraded ? 'Slab Koers' : (isManual ? 'Prijs Invoeren' : 'NL Richtprijs');
             const priceDisplay = card.currentPrice > 0 
                 ? `€ ${card.currentPrice.toFixed(2)}`
                 : `Handmatig invoeren ✏️`;
@@ -620,12 +728,14 @@
             }
 
             cardEl.innerHTML = `
+                ${lowConfidenceHTML}
+
                 <div class="flex items-start justify-between gap-3">
                     <div class="space-y-1">
                         <div class="flex flex-wrap items-center gap-1.5">
-                            <span class="text-[11px] font-extrabold text-brand-cyan bg-brand-cyan/10 border border-brand-cyan/20 px-2.5 py-0.5 rounded-full">
-                                ${headerCode}
-                            </span>
+                            <button onclick="editCardDetails(${card.id})" title="Tik om naam of nummer aan te passen" class="text-[11px] font-extrabold text-brand-cyan bg-brand-cyan/10 border border-brand-cyan/20 hover:border-brand-cyan px-2.5 py-0.5 rounded-full transition">
+                                <span id="code-badge-${card.id}">${headerCode}</span> <i class="fa-solid fa-pen text-[8px] ml-0.5 opacity-70"></i>
+                            </button>
                             <span class="text-[11px] font-bold text-white/90 bg-brand-surface border border-brand-border px-2 py-0.5 rounded-full">
                                 ${flag} ${card.language}
                             </span>
@@ -634,7 +744,7 @@
                                 <i class="fa-solid fa-gem text-[10px]"></i> ${card.gradingCompany} ${card.grade || ''}
                             </span>` : ''}
                         </div>
-                        <h3 class="text-lg font-extrabold text-white tracking-tight leading-snug">
+                        <h3 id="card-title-${card.id}" class="text-lg font-extrabold text-white tracking-tight leading-snug">
                             ${card.name}
                         </h3>
                         <p class="text-xs text-brand-textMuted font-medium">
@@ -656,7 +766,7 @@
                 </div>
 
                 <div class="flex flex-wrap items-center justify-between text-[11px] pt-0.5 gap-2">
-                    <span class="px-2.5 py-0.5 rounded-full border text-[10px] font-bold ${sourceBadgeColor}">
+                    <span id="source-badge-${card.id}" class="px-2.5 py-0.5 rounded-full border text-[10px] font-bold ${sourceBadgeColor}">
                         <i class="fa-solid fa-circle-check text-[9px] mr-1"></i>${card.priceSource}
                     </span>
                     <div class="flex items-center gap-3 text-brand-textMuted font-medium text-[11px]">
@@ -664,10 +774,11 @@
                     </div>
                 </div>
 
+                ${variantHTML}
                 ${conditionHTML}
 
                 <div class="space-y-2 pt-1">
-                    <a href="${card.marketUrl}" target="_blank" rel="noopener noreferrer" class="w-full py-2.5 rounded-full bg-brand-surface border border-brand-border hover:border-brand-cyan/50 text-white font-extrabold text-xs transition flex items-center justify-center gap-2">
+                    <a id="market-link-${card.id}" href="${card.marketUrl}" target="_blank" rel="noopener noreferrer" class="w-full py-2.5 rounded-full bg-brand-surface border border-brand-border hover:border-brand-cyan/50 text-white font-extrabold text-xs transition flex items-center justify-center gap-2">
                         <i class="fa-solid ${marketBtnIcon} text-brand-cyan"></i>
                         <span>${marketBtnText}</span>
                     </a>
@@ -695,11 +806,52 @@
             cardsContainer.appendChild(cardEl);
         }
 
+        window.setVariant = function(cardId, variantKey) {
+            const card = currentCards.find(c => c.id === cardId);
+            if (!card) return;
+
+            card.variant = variantKey;
+            const varLabel = document.getElementById(`var-label-${cardId}`);
+            if (varLabel) varLabel.textContent = variantKey;
+
+            // Pas direct de bekende Reverse of Normale Cardmarket-prijs toe indien beschikbaar
+            if (variantKey === 'Reverse Holo' && card.reversePriceEUR && card.reversePriceEUR > 0) {
+                card.basePriceNM = card.reversePriceEUR;
+                card.currentPrice = Math.round((card.basePriceNM * card.conditionFactor) * 100) / 100;
+            } else if (variantKey === 'Normal' && card.normalPriceEUR && card.normalPriceEUR > 0) {
+                card.basePriceNM = card.normalPriceEUR;
+                card.currentPrice = Math.round((card.basePriceNM * card.conditionFactor) * 100) / 100;
+            }
+
+            const priceEl = document.getElementById(`price-val-${cardId}`);
+            if (priceEl && card.currentPrice > 0) {
+                priceEl.textContent = `€ ${card.currentPrice.toFixed(2)}`;
+                priceEl.className = "text-base font-black text-brand-mint";
+            }
+
+            // Update directe Cardmarket link met juiste filter (bijv. &isReverseHolo=Y of Master Ball)
+            const marketLink = document.getElementById(`market-link-${cardId}`);
+            if (marketLink) {
+                card.marketUrl = buildCardmarketUrl(card);
+                marketLink.href = card.marketUrl;
+            }
+
+            ['Normal', 'ReverseHolo', 'MasterBall'].forEach(k => {
+                const btn = document.getElementById(`var-btn-${cardId}-${k}`);
+                if (!btn) return;
+                const matchKey = variantKey.replace(/\s+/g, '');
+                btn.className = (k === matchKey)
+                    ? "py-2 px-1.5 rounded-xl text-[11px] font-extrabold transition truncate bg-brand-cyan text-black"
+                    : "py-2 px-1.5 rounded-xl text-[11px] font-extrabold transition truncate bg-brand-surface border border-brand-border text-brand-textMuted hover:text-white";
+            });
+        };
+
         window.setCondition = function(cardId, conditionName, factor) {
             const card = currentCards.find(c => c.id === cardId);
             if (!card) return;
 
             card.condition = conditionName;
+            card.conditionFactor = factor;
             if (card.basePriceNM > 0) {
                 card.currentPrice = Math.round((card.basePriceNM * factor) * 100) / 100;
             }
@@ -722,6 +874,33 @@
                     btn.className = "py-2 rounded-xl text-xs font-extrabold transition bg-brand-surface border border-brand-border text-brand-textMuted hover:text-white";
                 }
             });
+        };
+
+        window.editCardDetails = function(cardId) {
+            const card = currentCards.find(c => c.id === cardId);
+            if (!card) return;
+
+            const newName = prompt("Kaartnaam aanpassen:", card.name);
+            if (newName !== null && newName.trim() !== "") {
+                card.name = newName.trim();
+            }
+            const newNum = prompt("Kaartnummer aanpassen (bijv. 116):", card.number);
+            if (newNum !== null && newNum.trim() !== "") {
+                card.number = newNum.trim();
+            }
+
+            const titleEl = document.getElementById(`card-title-${cardId}`);
+            if (titleEl) titleEl.textContent = card.name;
+
+            const badgeEl = document.getElementById(`code-badge-${cardId}`);
+            const numLabel = card.setTotal ? `${card.number}/${card.setTotal}` : `${card.number}`;
+            if (badgeEl) badgeEl.textContent = card.setCode ? `${card.setCode} ${numLabel}` : `#${numLabel}`;
+
+            const marketLink = document.getElementById(`market-link-${cardId}`);
+            if (marketLink) {
+                card.marketUrl = buildCardmarketUrl(card);
+                marketLink.href = card.marketUrl;
+            }
         };
 
         window.editCardPrice = function(cardId) {
@@ -762,8 +941,7 @@
         window.shareWhatsAppSingle = function(cardId) {
             const card = currentCards.find(c => c.id === cardId);
             if (!card) return;
-            const text = generateCardText(card);
-            openWhatsApp(text);
+            openWhatsApp(generateCardText(card));
         };
 
         bulkCopyBtn.addEventListener('click', () => {
@@ -773,9 +951,10 @@
                 const flag = getFlag(c.languageCode);
                 const numLabel = c.setTotal ? `${c.number}/${c.setTotal}` : `${c.number}`;
                 const setCodeLabel = c.setCode ? `${c.setCode} ` : '';
+                const variantLabel = (c.variant && c.variant !== 'Normal' && c.variant !== 'Holo') ? ` • ${c.variant}` : '';
                 const certLine = (c.isGraded && c.certNumber) ? `\n🏷️ Cert: #${c.certNumber}` : '';
                 const priceText = c.currentPrice > 0 ? `€ ${c.currentPrice.toFixed(2)}` : `Bieden`;
-                return `🃏 ${c.name} (${setCodeLabel}${numLabel})\n📍 Serie: ${c.setName}\n🌐 Taal: ${flag} ${c.language}\n✨ Conditie: ${c.condition}${certLine}\n💶 Prijs: ${priceText}`;
+                return `🃏 ${c.name} (${setCodeLabel}${numLabel}${variantLabel})\n📍 Serie: ${c.setName}\n🌐 Taal: ${flag} ${c.language}\n✨ Conditie: ${c.condition}${certLine}\n💶 Prijs: ${priceText}`;
             }).join('\n\n');
 
             const text = `Hey community! 👋\n\nHierbij bied ik mijn kaarten aan:\n\n${cardList}\n\nStuur gerust een berichtje bij interesse! 🤝`;
@@ -795,9 +974,10 @@
                 const flag = getFlag(c.languageCode);
                 const numLabel = c.setTotal ? `${c.number}/${c.setTotal}` : `${c.number}`;
                 const setCodeLabel = c.setCode ? `${c.setCode} ` : '';
+                const variantLabel = (c.variant && c.variant !== 'Normal' && c.variant !== 'Holo') ? ` • ${c.variant}` : '';
                 const certLine = (c.isGraded && c.certNumber) ? `\n🏷️ Cert: #${c.certNumber}` : '';
                 const priceText = c.currentPrice > 0 ? `€ ${c.currentPrice.toFixed(2)}` : `Bieden`;
-                return `🃏 ${c.name} (${setCodeLabel}${numLabel})\n📍 Serie: ${c.setName}\n🌐 Taal: ${flag} ${c.language}\n✨ Conditie: ${c.condition}${certLine}\n💶 Prijs: ${priceText}`;
+                return `🃏 ${c.name} (${setCodeLabel}${numLabel}${variantLabel})\n📍 Serie: ${c.setName}\n🌐 Taal: ${flag} ${c.language}\n✨ Conditie: ${c.condition}${certLine}\n💶 Prijs: ${priceText}`;
             }).join('\n\n');
 
             const text = `Hey community! 👋\n\nHierbij bied ik mijn kaarten aan:\n\n${cardList}\n\nStuur gerust een berichtje bij interesse! 🤝`;
