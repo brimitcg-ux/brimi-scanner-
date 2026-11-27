@@ -211,7 +211,7 @@
                     <i class="fa-solid fa-circle-notch fa-spin text-brand-mint"></i>
                     Foto optimaliseren...
                 </span>
-                <span class="text-brand-textMuted font-semibold">Gemini 3 Vision</span>
+                <span class="text-brand-textMuted font-semibold">Live Analyse</span>
             </div>
 
             <div class="w-full bg-[#040812] h-2 rounded-full overflow-hidden border border-brand-border">
@@ -281,9 +281,9 @@
                         <i class="fa-solid fa-bolt"></i>
                     </div>
                     <div class="space-y-1">
-                        <h4 class="text-sm font-extrabold text-white">Cardmarket NL Laagste Vraagprijs</h4>
+                        <h4 class="text-sm font-extrabold text-white">Actuele Richtprijs</h4>
                         <p class="text-xs text-brand-textMuted font-medium leading-relaxed">
-                            Berekent direct de scherpste Near Mint richtprijs voor de Nederlandse markt en linkt rechtstreeks naar NL aanbieders.
+                            Geeft direct een scherpe Near Mint richtprijs én linkt met één tik door naar het actuele aanbod op Cardmarket NL.
                         </p>
                     </div>
                 </div>
@@ -446,13 +446,13 @@
         });
 
         async function executeScan(base64Data) {
-            statusTitle.innerHTML = `<i class="fa-solid fa-circle-notch fa-spin text-brand-mint"></i> Kaart, variant & set herkennen...`;
-            statusSubtitle.textContent = "Gemini 3 Vision leest kaartnummer, setcode en holo-variant...";
+            statusTitle.innerHTML = `<i class="fa-solid fa-circle-notch fa-spin text-brand-mint"></i> Kaart herkennen...`;
+            statusSubtitle.textContent = "Kaartnummer, serie en uitvoering analyseren...";
             progressBar.style.width = "50%";
 
             const priceTimer = setTimeout(() => {
-                statusTitle.innerHTML = `<i class="fa-solid fa-circle-notch fa-spin text-brand-mint"></i> Nederlandse bodemprijs ophalen...`;
-                statusSubtitle.textContent = "Cardmarket NL en PriceCharting benchmark raadplegen...";
+                statusTitle.innerHTML = `<i class="fa-solid fa-circle-notch fa-spin text-brand-mint"></i> Richtprijs berekenen...`;
+                statusSubtitle.textContent = "Actuele marktdata ophalen...";
                 progressBar.style.width = "82%";
             }, 950);
 
@@ -649,7 +649,7 @@
                             </div>
                             <div>
                                 <p class="text-xs font-extrabold text-white">${card.condition}</p>
-                                <p class="text-[10px] text-amber-300/80 font-medium">${card.priceSource}</p>
+                                <p class="text-[10px] text-amber-300/80 font-medium">Gecertificeerde Slab</p>
                             </div>
                         </div>
                         <div class="text-right">
@@ -687,24 +687,10 @@
             const marketBtnText = card.isGraded ? 'Bekijk PriceCharting Koers' : 'Bekijk op Cardmarket NL';
 
             const isManual = card.priceSource.includes("Handmatig");
-            const sourceBadgeColor = isManual
-                ? "text-amber-400 bg-amber-500/10 border-amber-500/30"
-                : (card.isGraded ? "text-amber-400 bg-amber-500/10 border-amber-500/20" : "text-brand-mint bg-brand-mint/10 border-brand-mint/30");
-
-            const priceTitle = card.isGraded ? 'Slab Koers' : (isManual ? 'Prijs Invoeren' : 'NL Laagste Prijs');
+            const priceTitle = card.isGraded ? 'Slab Richtprijs' : (isManual ? 'Prijs Invoeren' : 'Richtprijs');
             const priceDisplay = card.currentPrice > 0 
                 ? `€ ${card.currentPrice.toFixed(2)}`
                 : `Handmatig invoeren ✏️`;
-
-            let subStatsHTML = '';
-            if (card.lowPriceEUR && Math.abs(card.lowPriceEUR - card.currentPrice) >= 0.15) {
-                subStatsHTML += `<span>EU Bodem: <strong class="text-white font-bold">€ ${card.lowPriceEUR.toFixed(2)}</strong></span>`;
-            }
-            if (card.trendPriceEUR && Math.abs(card.trendPriceEUR - card.currentPrice) >= 0.15) {
-                subStatsHTML += `<span>Trend: <strong class="text-white font-bold">€ ${card.trendPriceEUR.toFixed(2)}</strong></span>`;
-            } else if (card.avg30EUR) {
-                subStatsHTML += `<span>30d Gem: <strong class="text-white font-bold">€ ${card.avg30EUR.toFixed(2)}</strong></span>`;
-            }
 
             cardEl.innerHTML = `
                 <div class="flex items-start justify-between gap-3">
@@ -740,15 +726,6 @@
                             </span>
                             <i class="fa-solid fa-pen text-[10px] text-brand-textMuted group-hover:text-brand-mint transition"></i>
                         </div>
-                    </div>
-                </div>
-
-                <div class="flex flex-wrap items-center justify-between text-[11px] pt-0.5 gap-2">
-                    <span id="source-badge-${card.id}" class="px-2.5 py-0.5 rounded-full border text-[10px] font-bold ${sourceBadgeColor}">
-                        <i class="fa-solid fa-circle-check text-[9px] mr-1"></i>${card.priceSource}
-                    </span>
-                    <div class="flex items-center gap-3 text-brand-textMuted font-medium text-[11px]">
-                        ${subStatsHTML}
                     </div>
                 </div>
 
