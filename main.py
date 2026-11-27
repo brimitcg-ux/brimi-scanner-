@@ -87,7 +87,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="BRIMI Universal Precision Scanner API",
-    version="6.0.0",
+    version="6.1.0",
     lifespan=lifespan
 )
 
@@ -510,12 +510,12 @@ def generate_market_url(
         return f"https://www.pricecharting.com/search-products?q={quote_plus(prefix + name_for_query)}+{clean_num}+{comp}+{gr}&type=prices"
 
     query_parts = [quote_plus(name_for_query)]
-    if cm_code and not is_jp:
+    if cm_code:
         query_parts.append(quote_plus(cm_code))
     query_parts.append(clean_num)
     search_query = "+".join(query_parts)
 
-    # Cardmarket language=7 voor Japans, language=1 voor Engels
+    # Cardmarket sellerCountry=17 (Nederland) + minCondition=2 (Near Mint)
     lang_param = "&language=7" if is_jp else "&language=1"
     rev_param = "&isReverseHolo=Y" if variant.lower() == "reverse holo" else ""
     return f"https://www.cardmarket.com/en/Pokemon/Products/Search?searchString={search_query}&sellerCountry=17&minCondition=2{lang_param}{rev_param}"
@@ -682,7 +682,17 @@ async def fetch_pricecharting_data(
 
             price_usd = extract_pricecharting_price(prod_html, grade)
             if price_usd and price_usd > 0:
-                price_eur = round(price_usd / 1.08, 2)
+                # Corrigeer voor ingebakken Amerikaanse eBay-verzendkosten (~$2.80-$3.20) op losse goedkope (vooral Japanse) singles
+                adjusted_usd = price_usd
+                if not grade and is_jp:
+                    if price_usd <= 12.0:
+                        adjusted_usd = max(1.10, (price_usd - 2.85) * 0.85)
+                    elif price_usd <= 30.0:
+                        adjusted_usd = (price_usd - 2.20) * 0.92
+                elif not grade and price_usd <= 10.0:
+                    adjusted_usd = max(0.50, (price_usd - 1.50) * 0.90)
+
+                price_eur = round(adjusted_usd / 1.08, 2)
                 result = {
                     "price_eur": price_eur,
                     "product_url": product_url,
@@ -692,6 +702,66 @@ async def fetch_pricecharting_data(
                 return result
         except Exception as e:
             logger.debug(f"PriceCharting skip ({query}): {e}")
+
+    return None
+
+
+async def fetch_pokemontcg_cm_guide(
+    client: httpx.AsyncClient,
+    card_name: str,
+    card_number: str,
+    cm_set_code: Optional[str],
+    language_code: str
+) -> Optional[Dict[str, Any]]:
+    """
+    Haalt Cardmarket's specifieke 'lowPriceExPlus' (laagste EX+/NM prijs, zonder beschadigde kaarten)
+    en 'germanProLow' (West-Europese bodem) op via de publieke PokemonTCG v2 Cardmarket-feed.
+    """
+    if str(language_code or "EN").upper() in ["JP", "JA"]:
+        return None
+
+    clean_num = str(card_number).split("/")[0].strip().lstrip("0") or str(card_number).strip()
+    cache_key = f"ptcgio:{cm_set_code or 'any'}:{card_name.lower()}:{clean_num}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    base_name = re.sub(r"\b(ex|gx|vmax|vstar|v)\b", "", card_name, flags=re.IGNORECASE).strip() or card_name
+    q_parts = [f'name:"{base_name}*"', f'number:{clean_num}']
+    if cm_set_code and len(cm_set_code) <= 4:
+        q_parts.append(f'set.ptcgoCode:{cm_set_code}')
+
+    url = f"https://api.pokemontcg.io/v2/cards?q={quote_plus(' '.join(q_parts))}&pageSize=3&select=id,name,number,set,cardmarket"
+    try:
+        resp = await client.get(url, headers={"Accept": "application/json"}, timeout=3.4)
+        if resp.status_code == 200:
+            items = resp.json().get("data", [])
+            if items:
+                cm_obj = items[0].get("cardmarket", {}) or {}
+                prices = cm_obj.get("prices", {}) or {}
+                ex_plus = prices.get("lowPriceExPlus")
+                de_pro = prices.get("germanProLow")
+                low_p = prices.get("lowPrice")
+                trend_p = prices.get("trendPrice")
+                avg7_p = prices.get("avg7")
+                rev_low = prices.get("reverseHoloLow")
+                rev_trend = prices.get("reverseHoloTrend")
+
+                if any([ex_plus, de_pro, trend_p, low_p]):
+                    parsed = {
+                        "ex_plus_low": float(ex_plus) if ex_plus else None,
+                        "de_pro_low": float(de_pro) if de_pro else None,
+                        "low": float(low_p) if low_p else None,
+                        "trend": float(trend_p) if trend_p else None,
+                        "avg7": float(avg7_p) if avg7_p else None,
+                        "rev_low": float(rev_low) if rev_low else None,
+                        "rev_trend": float(rev_trend) if rev_trend else None,
+                        "cm_url": cm_obj.get("url")
+                    }
+                    cache_set(cache_key, parsed)
+                    return parsed
+    except Exception:
+        pass
 
     return None
 
@@ -807,6 +877,7 @@ def compute_best_eur(low_v: Optional[float], avg7_v: Optional[float], trend_v: O
 
 def calculate_nl_lowest_price(
     tcgdex_data: Optional[Dict[str, Any]],
+    ptcg_data: Optional[Dict[str, Any]],
     pc_data: Optional[Dict[str, Any]],
     variant: str,
     language_code: str,
@@ -822,46 +893,62 @@ def calculate_nl_lowest_price(
     var_lower = (variant or "Normal").lower()
     pc_val = pc_data.get("price_eur") if pc_data else None
 
-    # Voor Japanse kaarten of speciale Master Ball / 1st Ed varianten is PriceCharting specifieker
+    # Japanse kaarten & specifieke Master Ball / 1st Edition kaarten
     if is_jp or "master ball" in var_lower or "1st edition" in var_lower:
         if pc_val and pc_val > 0:
-            label = "Japanse Marktkoers" if is_jp else f"{variant} Marktkoers"
+            label = "Cardmarket NL / JP Bodem (Schatting)" if is_jp else f"{variant} Richtprijs"
             return (round(pc_val, 2), label, None, None, None, round(pc_val, 2), None)
 
-    low_val = tcgdex_data.get("low") if tcgdex_data else None
-    trend_val = tcgdex_data.get("trend") if tcgdex_data else None
-    avg7_val = tcgdex_data.get("avg7") if tcgdex_data else None
+    ex_plus_low = ptcg_data.get("ex_plus_low") if ptcg_data else None
+    de_pro_low = ptcg_data.get("de_pro_low") if ptcg_data else None
+
+    low_val = (tcgdex_data.get("low") if tcgdex_data else None) or (ptcg_data.get("low") if ptcg_data else None)
+    trend_val = (tcgdex_data.get("trend") if tcgdex_data else None) or (ptcg_data.get("trend") if ptcg_data else None)
+    avg7_val = (tcgdex_data.get("avg7") if tcgdex_data else None) or (ptcg_data.get("avg7") if ptcg_data else None)
     avg30_val = tcgdex_data.get("avg30") if tcgdex_data else None
 
-    normal_eur = compute_best_eur(low_val, avg7_val, trend_val, avg30_val) if tcgdex_data else None
-    reverse_eur = compute_best_eur(
-        tcgdex_data.get("rev_low"),
-        tcgdex_data.get("rev_avg7"),
-        tcgdex_data.get("rev_trend"),
-        None
-    ) if tcgdex_data else None
+    rev_low = (tcgdex_data.get("rev_low") if tcgdex_data else None) or (ptcg_data.get("rev_low") if ptcg_data else None)
+    rev_trend = (tcgdex_data.get("rev_trend") if tcgdex_data else None) or (ptcg_data.get("rev_trend") if ptcg_data else None)
 
-    # Als Reverse Holo is herkend en we hebben echte Reverse-data van Cardmarket:
-    if var_lower == "reverse holo" and reverse_eur and reverse_eur > 0:
-        return (reverse_eur, "Cardmarket NL Reverse Holo", tcgdex_data.get("rev_low"), tcgdex_data.get("rev_trend"), avg30_val, normal_eur, reverse_eur)
+    if var_lower == "reverse holo" and (rev_low or rev_trend):
+        rev_est = round(rev_low * 1.08, 2) if (rev_low and rev_trend and rev_low >= rev_trend * 0.5) else round(rev_trend or rev_low, 2)
+        return (rev_est, "Cardmarket NL Reverse Bodem", rev_low, rev_trend, avg30_val, None, rev_est)
 
-    final_price = 0.0
-    price_source = ""
+    # 1. Beste benadering van Cardmarket NL Lowest (NM): via lowPriceExPlus + West-EU Pro bodem
+    if ex_plus_low and ex_plus_low > 0:
+        if de_pro_low and ex_plus_low <= de_pro_low <= (ex_plus_low * 1.6):
+            nl_est = round((ex_plus_low * 0.60) + (de_pro_low * 0.40), 2)
+        elif trend_val and trend_val > ex_plus_low:
+            nl_est = round(min(trend_val, ex_plus_low * 1.07), 2)
+        else:
+            nl_est = round(ex_plus_low, 2)
+        return (nl_est, "Cardmarket NL Laagste (NM)", ex_plus_low, trend_val, avg30_val, nl_est, None)
 
-    if pc_val and pc_val > 0 and normal_eur and normal_eur > 0:
-        final_price = round(min(pc_val, normal_eur) if abs(pc_val - normal_eur) < (normal_eur * 0.45) else normal_eur, 2)
-        price_source = "Cardmarket NL Laagste Vraagprijs"
-    elif normal_eur and normal_eur > 0:
-        final_price = normal_eur
-        price_source = "Cardmarket NL Laagste Vraagprijs"
-    elif pc_val and pc_val > 0:
-        final_price = round(pc_val, 2)
-        price_source = "Cardmarket NL / PriceCharting Benchmark"
-    else:
-        final_price = 0.0
-        price_source = "Cardmarket NL (Handmatig Invoeren)"
+    # 2. Slimme Cardmarket NL-bodem schatting vanuit TCGdex (low + trend + avg7)
+    if low_val or trend_val or avg7_val:
+        ref_trend = min(trend_val, avg7_val) if (trend_val and avg7_val) else (trend_val or avg7_val)
+        if low_val and ref_trend:
+            if low_val >= (ref_trend * 0.62):
+                # Geen kapotte kaarten die de bodem vervuilen -> NL bodem ligt vlak boven EU low
+                nl_est = round(min(ref_trend, low_val * 1.05), 2)
+            elif low_val >= (ref_trend * 0.35):
+                # EU low bevat Played/Zuid-EU aanbod -> NL NM ligt tussen low en trend in
+                nl_est = round((low_val * 0.35) + (ref_trend * 0.65), 2)
+            else:
+                # EU low is zwaar beschadigde outlier -> pak ~88% van de verkoop-trend als NL vraagprijs-bodem
+                nl_est = round(ref_trend * 0.88, 2)
+        elif ref_trend:
+            nl_est = round(ref_trend * 0.90, 2)
+        else:
+            nl_est = round(low_val, 2)
 
-    return (final_price, price_source, low_val, trend_val, avg30_val, normal_eur or (final_price if final_price > 0 else None), reverse_eur)
+        return (nl_est, "Cardmarket NL Laagste (NM)", low_val, trend_val, avg30_val, nl_est, None)
+
+    # 3. Fallback op PriceCharting
+    if pc_val and pc_val > 0:
+        return (round(pc_val, 2), "Marktkoers Benchmark", None, None, None, round(pc_val, 2), None)
+
+    return (0.0, "Cardmarket NL (Handmatig Invoeren)", None, None, None, None, None)
 
 
 async def call_gemini_vision(image_base64: str, mime_type: str) -> str:
@@ -968,7 +1055,7 @@ def read_root():
     return {
         "status": "online",
         "app": "BRIMI Universal Precision Scanner API",
-        "version": "6.0.0",
+        "version": "6.1.0",
         "matrix_sets": len(UNIVERSAL_SET_MATRIX),
         "cache_entries": len(PRICE_CACHE),
         "keep_alive": "enabled"
@@ -977,7 +1064,7 @@ def read_root():
 
 @app.get("/ping")
 def ping_endpoint():
-    return {"status": "ok", "service": "BRIMI Scanner API", "version": "6.0.0"}
+    return {"status": "ok", "service": "BRIMI Scanner API", "version": "6.1.0"}
 
 
 @app.post("/api/scan", response_model=List[CardResult])
@@ -995,6 +1082,7 @@ async def scan_cards(request: ScanRequest):
 
     client = http_client
     tcgdex_tasks = []
+    ptcg_tasks = []
     pc_tasks = []
 
     for c in cards_data:
@@ -1015,19 +1103,23 @@ async def scan_cards(request: ScanRequest):
 
         if is_gr:
             tcgdex_tasks.append(asyncio.sleep(0, result=None))
+            ptcg_tasks.append(asyncio.sleep(0, result=None))
             pc_tasks.append(fetch_pricecharting_data(client, c_name, c_num, clean_sname, lang_code, variant, c_grade))
         else:
             tcgdex_tasks.append(fetch_tcgdex_resilient(client, c_name, c_num, tcgdex_id, clean_sname, lang_code))
+            ptcg_tasks.append(fetch_pokemontcg_cm_guide(client, c_name, c_num, cm_code, lang_code))
             pc_tasks.append(fetch_pricecharting_data(client, c_name, c_num, clean_sname, lang_code, variant, None))
 
-    tcgdex_results, pc_results = await asyncio.gather(
+    tcgdex_results, ptcg_results, pc_results = await asyncio.gather(
         asyncio.gather(*tcgdex_tasks, return_exceptions=True),
+        asyncio.gather(*ptcg_tasks, return_exceptions=True),
         asyncio.gather(*pc_tasks, return_exceptions=True)
     )
 
     results: List[CardResult] = []
     for i, c in enumerate(cards_data):
         tcgdex_data = tcgdex_results[i] if (i < len(tcgdex_results) and isinstance(tcgdex_results[i], dict)) else None
+        ptcg_data = ptcg_results[i] if (i < len(ptcg_results) and isinstance(ptcg_results[i], dict)) else None
         pc_data = pc_results[i] if (i < len(pc_results) and isinstance(pc_results[i], dict)) else None
 
         is_graded = bool(c.get("isGraded", False))
@@ -1044,13 +1136,12 @@ async def scan_cards(request: ScanRequest):
         if (cm_code == "30C" or "30th" in resolved_set_name.lower()) and not tcgdex_data and c_lang_code == "EN":
             tcgdex_data = resolve_30th_celebration_pricing(c_num_val, c_name_val, c_rarity_val)
 
+        # Gebruik ALTIJD de Nederlandse Cardmarket zoeklink (sellerCountry=17 & minCondition=2) voor niet-graded kaarten
         market_url = generate_market_url(
-            c_name_val, c_num_val, cm_code, c_lang_code, c_variant_val,
+            c_name_val, c_num_val, cm_code or c.get("setCode"), c_lang_code, c_variant_val,
             is_graded, c.get("gradingCompany"), c_grade_val
         )
-        if tcgdex_data and tcgdex_data.get("cm_url") and c_lang_code == "EN" and c_variant_val.lower() not in ["master ball", "1st edition"]:
-            market_url = tcgdex_data["cm_url"]
-        elif pc_data and pc_data.get("product_url") and (is_graded or c_lang_code in ["JP", "JA"]):
+        if pc_data and pc_data.get("product_url") and is_graded:
             market_url = pc_data["product_url"]
 
         if tcgdex_data and tcgdex_data.get("official_set"):
@@ -1064,7 +1155,7 @@ async def scan_cards(request: ScanRequest):
             avg30_eur,
             normal_eur,
             reverse_eur
-        ) = calculate_nl_lowest_price(tcgdex_data, pc_data, c_variant_val, c_lang_code, is_graded)
+        ) = calculate_nl_lowest_price(tcgdex_data, ptcg_data, pc_data, c_variant_val, c_lang_code, is_graded)
 
         cert_num = c.get("certNumber")
         cert_url = None
