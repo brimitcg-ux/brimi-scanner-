@@ -1,10 +1,12 @@
 import os
 import re
+import gc
+import time
 import json
-import base64
 import httpx
 import asyncio
 import logging
+from collections import OrderedDict
 from urllib.parse import quote_plus
 from typing import List, Optional, Dict, Any, Tuple
 from contextlib import asynccontextmanager
@@ -15,30 +17,63 @@ from pydantic import BaseModel
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("brimi-backend")
 
+# Gedeelde HTTP-client & begrensde prijscache (voorkomt Render 512MB RAM crashes)
+http_client: Optional[httpx.AsyncClient] = None
+PRICE_CACHE: OrderedDict = OrderedDict()
+PRICE_CACHE_MAX = 250
+PRICE_CACHE_TTL = 1200  # 20 minuten
+
+
+def cache_get(key: str) -> Optional[Any]:
+    item = PRICE_CACHE.get(key)
+    if not item:
+        return None
+    ts, val = item
+    if (time.time() - ts) > PRICE_CACHE_TTL:
+        PRICE_CACHE.pop(key, None)
+        return None
+    PRICE_CACHE.move_to_end(key)
+    return val
+
+
+def cache_set(key: str, val: Any) -> None:
+    PRICE_CACHE[key] = (time.time(), val)
+    PRICE_CACHE.move_to_end(key)
+    while len(PRICE_CACHE) > PRICE_CACHE_MAX:
+        PRICE_CACHE.popitem(last=False)
+
+
 async def keep_alive_ping_loop():
     """
-    Naadloze achtergrond keep-alive ping:
-    Voorkomt dat Render na 15 minuten inactiviteit in slaapstand valt.
-    Stuurt elke 8 minuten een lichte GET-ping naar het eigen publieke Render-adres.
+    Achtergrond keep-alive ping om Render zo lang mogelijk wakker te houden.
+    Gebruikt de gedeelde http_client om geheugenlekken te voorkomen.
     """
     await asyncio.sleep(25)
     target_url = os.getenv("RENDER_EXTERNAL_URL", "https://brimi-scanner.onrender.com").rstrip("/")
     ping_url = f"{target_url}/ping"
-    logger.info(f"⚡ BRIMI Naadloze Keep-Alive ping geactiveerd op {ping_url} (interval: 8 min).")
+    logger.info(f"⚡ BRIMI Keep-Alive actief op {ping_url} (interval: 8 min).")
 
     while True:
         try:
-            async with httpx.AsyncClient(timeout=10.0) as client:
-                r = await client.get(ping_url)
+            if http_client:
+                r = await http_client.get(ping_url, timeout=8.0)
                 if r.status_code == 200:
-                    logger.info("🟢 Keep-alive ping succesvol verzonden. Render blijft 24/7 actief.")
+                    logger.info("🟢 Keep-alive ping OK.")
         except Exception as e:
-            logger.debug(f"Keep-alive ping poging (geen impact op werking): {e}")
-        
+            logger.debug(f"Keep-alive ping overgeslagen: {e}")
+
         await asyncio.sleep(480)
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global http_client
+    limits = httpx.Limits(max_connections=20, max_keepalive_connections=8)
+    http_client = httpx.AsyncClient(
+        limits=limits,
+        timeout=httpx.Timeout(18.0, connect=6.0),
+        follow_redirects=True
+    )
     ping_task = asyncio.create_task(keep_alive_ping_loop())
     yield
     ping_task.cancel()
@@ -46,10 +81,13 @@ async def lifespan(app: FastAPI):
         await ping_task
     except asyncio.CancelledError:
         pass
+    if http_client:
+        await http_client.aclose()
+
 
 app = FastAPI(
     title="BRIMI Universal Precision Scanner API",
-    version="5.7.0",
+    version="6.0.0",
     lifespan=lifespan
 )
 
@@ -61,9 +99,11 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
 class ScanRequest(BaseModel):
     image_base64: str
     mime_type: Optional[str] = "image/jpeg"
+
 
 class CardResult(BaseModel):
     cardName: str
@@ -74,6 +114,8 @@ class CardResult(BaseModel):
     language: str
     languageCode: str
     rarity: str
+    variant: str = "Normal"
+    confidence: float = 0.95
     condition: str
     isGraded: bool = False
     gradingCompany: Optional[str] = None
@@ -82,6 +124,8 @@ class CardResult(BaseModel):
     certUrl: Optional[str] = None
     currentPrice: float
     basePriceNM: float
+    normalPriceEUR: Optional[float] = None
+    reversePriceEUR: Optional[float] = None
     estimatedPriceEUR: float
     lowPriceEUR: Optional[float] = None
     trendPriceEUR: Optional[float] = None
@@ -89,111 +133,166 @@ class CardResult(BaseModel):
     directMarketUrl: str
     priceSource: str
 
+
 def get_api_keys() -> List[str]:
     raw_keys = os.getenv("GEMINI_API_KEY", "")
-    keys = [
-        k.strip().strip('"').strip("'") 
-        for k in raw_keys.split(",") 
+    return [
+        k.strip().strip('"').strip("'")
+        for k in raw_keys.split(",")
         if k.strip().strip('"').strip("'")
     ]
-    return keys
 
+
+# Echte, bestaande Gemini Vision-modellen op volgorde van OCR-precisie & snelheid
 CANDIDATE_MODELS = [
-    "gemini-flash-latest",
-    "gemini-3.8-flash",
-    "gemini-3.5-flash-lite",
-    "gemini-3.6-flash",
     "gemini-3-flash-preview",
-    "gemini-2.5-flash"
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-flash-latest"
 ]
+
+RESPONSE_SCHEMA = {
+    "type": "ARRAY",
+    "items": {
+        "type": "OBJECT",
+        "properties": {
+            "cardName": {"type": "STRING"},
+            "cardNumber": {"type": "STRING"},
+            "setTotal": {"type": "STRING"},
+            "setCode": {"type": "STRING"},
+            "setName": {"type": "STRING"},
+            "language": {"type": "STRING"},
+            "languageCode": {"type": "STRING"},
+            "rarity": {"type": "STRING"},
+            "variant": {"type": "STRING"},
+            "confidence": {"type": "NUMBER"},
+            "isGraded": {"type": "BOOLEAN"},
+            "gradingCompany": {"type": "STRING"},
+            "grade": {"type": "STRING"},
+            "certNumber": {"type": "STRING"}
+        },
+        "required": ["cardName", "cardNumber", "languageCode", "isGraded"]
+    }
+}
 
 SYSTEM_PROMPT = """
 Je bent de visuele inspectie-engine van BRIMI Scanner voor Pokémon TCG.
-Identificeer ALLE kaarten op de foto met uiterste precisie op basis van de 4 officiële tijdperken:
+Identificeer ALLE Pokémon-kaarten op de foto met uiterste precisie.
 
-1. VINTAGE (1999 – 2003: Wizards of the Coast):
-- HELEMAAL GEEN SYMBOOL rechtsonder het artwork + "/102": 100% gegarandeerd "Base Set" (Base 1). SetCode = "BS", SetName = "Base Set". Noem dit NOOIT Base Set 2!
-- Grote "2" met Pokéball + "/130": "Base Set 2" (B2).
-- Bloem: "Jungle" (JU). Skeletklauw: "Fossil" (FO). Zwarte "R": "Team Rocket" (TR).
+BELANGRIJKE OCR-REGELS:
+1. KAARTNUMMER & TOTAAL SPLITSEN:
+- Staat er links- of rechtsonder "116/086" of "GG10/GG70"? Zet ALLEEN "116" (of "GG10") in `cardNumber` en "086" (of "GG70") in `setTotal`.
+- Promo's zoals "SVP 085" of "SWSH260": `setCode` = "SVP" (of "SWSHP"), `cardNumber` = "085" (of "260").
 
-2. MIDDEN TIJDPERK (2004 – 2022: EX, DP, BW, XY, Sun & Moon, SWSH):
-- Set-symbool staat rechtsonder op de kaartrand of in een zwart-wit kader.
-- Trainer Galleries beginnen met "TG", Galarian Galleries met "GG".
+2. VARIANT HERKENNING (`variant` veld):
+Kies exact één van deze waarden:
+- "1st Edition" -> als het zwarte 'Edition 1'-stempeltje linksonder het artwork staat.
+- "Master Ball" -> als er een Master Ball ('M' op de bal) holo-patroon op het tekstvak zichtbaar is.
+- "Poke Ball" -> als er een Poké Ball holo-patroon op het tekstvak zichtbaar is.
+- "Reverse Holo" -> als het tekstvak glanst/patroon heeft maar het artwork NIET glanst (standaard reverse).
+- "Holo" -> als het artwork glanst of het een ex / V / VMAX / VSTAR / GX / IR / SIR / Full Art / Gold kaart is.
+- "Normal" -> bij een niet-glanzende basiskaart.
 
-3. SCARLET & VIOLET & MEGA EVOLUTION (2023 – 2026):
-- Zwart blokje linksonder met vaste opbouw: [TAAL] [SETCODE] [NUMMER/TOTAAL] [ZELDZAAMHEID].
-- "Pikachu with Grey Felt Hat" is ALTIJD: setCode = "SVP", setName = "Scarlet & Violet Promos", cardNumber = "085", setTotal = "225". Noem dit NOOIT "SVI" of gewone Scarlet & Violet!
-- ASC / ASH of noemer /217: setCode = "ASC", setName = "Ascended Heroes".
-- PFL of noemer /094 (bijv. Dewgong 097/094): setCode = "PFL", setName = "Phantasmal Flames".
-- ME01 of noemer /132: setCode = "ME01", setName = "Mega Evolution".
-- 30C of noemer /128 (bijv. Pikachu ex 149/128): setCode = "30C", setName = "30th Celebration".
+3. TIJDPERKEN & SETCODES:
+- VINTAGE (1999–2003):
+  * GEEN symbool rechtsonder het artwork + "/102" = ALTIJD Base Set (`setCode` = "BS", `setName` = "Base Set"). Noem dit NOOIT Base Set 2!
+  * "2" met Pokéball + "/130" = "Base Set 2" ("B2"). Bloem = "Jungle" ("JU"). Klauw = "Fossil" ("FO"). "R" = "Team Rocket" ("TR").
+- SCARLET & VIOLET / MEGA EVOLUTION (2023–2027):
+  * Lees de 3-letterige setcode linksonder exact af: bijv. SVI, PAL, OBF, MEW (151), PAR, PAF, TEF, TWM, SFA, SCR, SSP, PRE, JTG (Journey Together), DRI (Destined Rivals), BLK (Black Bolt), WHT (White Flare), ME01 (Mega Evolution), PFL (Phantasmal Flames), ASC (Ascended Heroes), DTR (Delta Reign), FLO (Flowing Fists), 30C (30th Celebration).
+  * "Pikachu with Grey Felt Hat" is ALTIJD `setCode` = "SVP", `setName` = "Scarlet & Violet Promos", `cardNumber` = "085".
 
 4. TAAL & GRADED SLABS:
-- Japanse karakters = "Japans" (JP), anders Engels (EN).
-- Slabs (PSA, CGC, BGS): isGraded = true, lees de grader, grade en het certificaatnummer.
-
-Geef ALTIJD een geldig JSON array terug met objecten:
-cardName, cardNumber, setTotal, setCode, setName, language, languageCode, rarity, isGraded, gradingCompany, grade, certNumber.
+- Japanse tekst = `language` "Japans", `languageCode` "JP". Engels = "Engels", "EN". Nederlands = "Nederlands", "NL". Duits = "Duits", "DE".
+- Zit de kaart in een harde grading case (PSA, CGC, BGS, Beckett, ACE)? Zet `isGraded` = true, vul `gradingCompany`, `grade` (bijv. "10" of "9.5") en `certNumber` in.
+- Geef in `confidence` (0.0 tot 1.0) aan hoe scherp het kaartnummer en de setcode leesbaar waren (bijv. 0.98 bij haarscherp, 0.72 als glans/vinger het nummer deels bedekt).
 """
 
 UNIVERSAL_SET_MATRIX: Dict[str, Dict[str, str]] = {
-    # ── MEGA EVOLUTION SERIE & 30TH (2025 – 2026) ──
+    # ── MEGA EVOLUTION SERIE & 30TH (2025 – 2027) ──
+    "flo": {"tcgdex": "me07", "cm": "FLO", "name": "Flowing Fists"},
+    "flowing fists": {"tcgdex": "me07", "cm": "FLO", "name": "Flowing Fists"},
+    "dtr": {"tcgdex": "me03", "cm": "DTR", "name": "Delta Reign"},
+    "delta reign": {"tcgdex": "me03", "cm": "DTR", "name": "Delta Reign"},
     "asc": {"tcgdex": "me02.5", "cm": "ASC", "name": "Ascended Heroes"},
     "ash": {"tcgdex": "me02.5", "cm": "ASC", "name": "Ascended Heroes"},
     "ascended heroes": {"tcgdex": "me02.5", "cm": "ASC", "name": "Ascended Heroes"},
     "pfl": {"tcgdex": "me02", "cm": "PFL", "name": "Phantasmal Flames"},
     "phantasmal flames": {"tcgdex": "me02", "cm": "PFL", "name": "Phantasmal Flames"},
     "me01": {"tcgdex": "me01", "cm": "ME01", "name": "Mega Evolution"},
+    "meg": {"tcgdex": "me01", "cm": "ME01", "name": "Mega Evolution"},
     "30c": {"tcgdex": "30th", "cm": "30C", "name": "30th Celebration"},
     "30th": {"tcgdex": "30th", "cm": "30C", "name": "30th Celebration"},
     "30th celebration": {"tcgdex": "30th", "cm": "30C", "name": "30th Celebration"},
 
     # ── SCARLET & VIOLET (2023 – 2025) ──
-    "sv01": {"tcgdex": "sv01", "cm": "SVI", "name": "Scarlet & Violet"},
-    "svi": {"tcgdex": "sv01", "cm": "SVI", "name": "Scarlet & Violet"},
-    "sv02": {"tcgdex": "sv02", "cm": "PAL", "name": "Paldea Evolved"},
-    "pal": {"tcgdex": "sv02", "cm": "PAL", "name": "Paldea Evolved"},
-    "sv03": {"tcgdex": "sv03", "cm": "OBF", "name": "Obsidian Flames"},
-    "obf": {"tcgdex": "sv03", "cm": "OBF", "name": "Obsidian Flames"},
+    "wht": {"tcgdex": "sv10.5w", "cm": "WHT", "name": "White Flare"},
+    "white flare": {"tcgdex": "sv10.5w", "cm": "WHT", "name": "White Flare"},
+    "blk": {"tcgdex": "sv10.5b", "cm": "BLK", "name": "Black Bolt"},
+    "black bolt": {"tcgdex": "sv10.5b", "cm": "BLK", "name": "Black Bolt"},
+    "dri": {"tcgdex": "sv10", "cm": "DRI", "name": "Destined Rivals"},
+    "sv10": {"tcgdex": "sv10", "cm": "DRI", "name": "Destined Rivals"},
+    "destined rivals": {"tcgdex": "sv10", "cm": "DRI", "name": "Destined Rivals"},
+    "jtg": {"tcgdex": "sv09", "cm": "JTG", "name": "Journey Together"},
+    "sv09": {"tcgdex": "sv09", "cm": "JTG", "name": "Journey Together"},
+    "journey together": {"tcgdex": "sv09", "cm": "JTG", "name": "Journey Together"},
+    "sv08.5": {"tcgdex": "sv08.5", "cm": "PRE", "name": "Prismatic Evolutions"},
+    "pre": {"tcgdex": "sv08.5", "cm": "PRE", "name": "Prismatic Evolutions"},
+    "sv08": {"tcgdex": "sv08", "cm": "SSP", "name": "Surging Sparks"},
+    "ssp": {"tcgdex": "sv08", "cm": "SSP", "name": "Surging Sparks"},
+    "sv07": {"tcgdex": "sv07", "cm": "SCR", "name": "Stellar Crown"},
+    "scr": {"tcgdex": "sv07", "cm": "SCR", "name": "Stellar Crown"},
+    "sv06.5": {"tcgdex": "sv06.5", "cm": "SFA", "name": "Shrouded Fable"},
+    "sfa": {"tcgdex": "sv06.5", "cm": "SFA", "name": "Shrouded Fable"},
+    "sv06": {"tcgdex": "sv06", "cm": "TWM", "name": "Twilight Masquerade"},
+    "twm": {"tcgdex": "sv06", "cm": "TWM", "name": "Twilight Masquerade"},
+    "sv05": {"tcgdex": "sv05", "cm": "TEF", "name": "Temporal Forces"},
+    "tef": {"tcgdex": "sv05", "cm": "TEF", "name": "Temporal Forces"},
+    "sv04.5": {"tcgdex": "sv04.5", "cm": "PAF", "name": "Paldean Fates"},
+    "paf": {"tcgdex": "sv04.5", "cm": "PAF", "name": "Paldean Fates"},
+    "sv04": {"tcgdex": "sv04", "cm": "PAR", "name": "Paradox Rift"},
+    "par": {"tcgdex": "sv04", "cm": "PAR", "name": "Paradox Rift"},
     "sv03.5": {"tcgdex": "sv03.5", "cm": "MEW", "name": "151"},
     "mew": {"tcgdex": "sv03.5", "cm": "MEW", "name": "151"},
     "151": {"tcgdex": "sv03.5", "cm": "MEW", "name": "151"},
-    "sv04": {"tcgdex": "sv04", "cm": "PAR", "name": "Paradox Rift"},
-    "par": {"tcgdex": "sv04", "cm": "PAR", "name": "Paradox Rift"},
-    "sv04.5": {"tcgdex": "sv04.5", "cm": "PAF", "name": "Paldean Fates"},
-    "paf": {"tcgdex": "sv04.5", "cm": "PAF", "name": "Paldean Fates"},
-    "sv05": {"tcgdex": "sv05", "cm": "TEF", "name": "Temporal Forces"},
-    "tef": {"tcgdex": "sv05", "cm": "TEF", "name": "Temporal Forces"},
-    "sv06": {"tcgdex": "sv06", "cm": "TWM", "name": "Twilight Masquerade"},
-    "twm": {"tcgdex": "sv06", "cm": "TWM", "name": "Twilight Masquerade"},
-    "sv06.5": {"tcgdex": "sv06.5", "cm": "SFA", "name": "Shrouded Fable"},
-    "sfa": {"tcgdex": "sv06.5", "cm": "SFA", "name": "Shrouded Fable"},
-    "sv07": {"tcgdex": "sv07", "cm": "SCR", "name": "Stellar Crown"},
-    "scr": {"tcgdex": "sv07", "cm": "SCR", "name": "Stellar Crown"},
-    "sv08": {"tcgdex": "sv08", "cm": "SSP", "name": "Surging Sparks"},
-    "ssp": {"tcgdex": "sv08", "cm": "SSP", "name": "Surging Sparks"},
-    "sv08.5": {"tcgdex": "sv08.5", "cm": "PRE", "name": "Prismatic Evolutions"},
-    "pre": {"tcgdex": "sv08.5", "cm": "PRE", "name": "Prismatic Evolutions"},
+    "sv03": {"tcgdex": "sv03", "cm": "OBF", "name": "Obsidian Flames"},
+    "obf": {"tcgdex": "sv03", "cm": "OBF", "name": "Obsidian Flames"},
+    "sv02": {"tcgdex": "sv02", "cm": "PAL", "name": "Paldea Evolved"},
+    "pal": {"tcgdex": "sv02", "cm": "PAL", "name": "Paldea Evolved"},
+    "sv01": {"tcgdex": "sv01", "cm": "SVI", "name": "Scarlet & Violet"},
+    "svi": {"tcgdex": "sv01", "cm": "SVI", "name": "Scarlet & Violet"},
 
     # ── SWORD & SHIELD (2020 – 2023) ──
     "swsh1": {"tcgdex": "swsh1", "cm": "SSH", "name": "Sword & Shield"},
+    "ssh": {"tcgdex": "swsh1", "cm": "SSH", "name": "Sword & Shield"},
     "swsh2": {"tcgdex": "swsh2", "cm": "RCL", "name": "Rebel Clash"},
+    "rcl": {"tcgdex": "swsh2", "cm": "RCL", "name": "Rebel Clash"},
     "swsh3": {"tcgdex": "swsh3", "cm": "DAA", "name": "Darkness Ablaze"},
+    "daa": {"tcgdex": "swsh3", "cm": "DAA", "name": "Darkness Ablaze"},
     "swsh3.5": {"tcgdex": "swsh3.5", "cm": "CPA", "name": "Champion's Path"},
+    "cpa": {"tcgdex": "swsh3.5", "cm": "CPA", "name": "Champion's Path"},
     "swsh4": {"tcgdex": "swsh4", "cm": "VIV", "name": "Vivid Voltage"},
+    "viv": {"tcgdex": "swsh4", "cm": "VIV", "name": "Vivid Voltage"},
     "swsh4.5": {"tcgdex": "swsh4.5", "cm": "SHF", "name": "Shining Fates"},
+    "shf": {"tcgdex": "swsh4.5", "cm": "SHF", "name": "Shining Fates"},
     "swsh5": {"tcgdex": "swsh5", "cm": "BST", "name": "Battle Styles"},
+    "bst": {"tcgdex": "swsh5", "cm": "BST", "name": "Battle Styles"},
     "swsh6": {"tcgdex": "swsh6", "cm": "CRE", "name": "Chilling Reign"},
+    "cre": {"tcgdex": "swsh6", "cm": "CRE", "name": "Chilling Reign"},
     "swsh7": {"tcgdex": "swsh7", "cm": "EVS", "name": "Evolving Skies"},
     "evs": {"tcgdex": "swsh7", "cm": "EVS", "name": "Evolving Skies"},
     "cel": {"tcgdex": "cel25", "cm": "CEL", "name": "Celebrations"},
     "celebrations": {"tcgdex": "cel25", "cm": "CEL", "name": "Celebrations"},
     "swsh8": {"tcgdex": "swsh8", "cm": "FST", "name": "Fusion Strike"},
+    "fst": {"tcgdex": "swsh8", "cm": "FST", "name": "Fusion Strike"},
     "swsh9": {"tcgdex": "swsh9", "cm": "BRS", "name": "Brilliant Stars"},
+    "brs": {"tcgdex": "swsh9", "cm": "BRS", "name": "Brilliant Stars"},
     "swsh10": {"tcgdex": "swsh10", "cm": "ASR", "name": "Astral Radiance"},
+    "asr": {"tcgdex": "swsh10", "cm": "ASR", "name": "Astral Radiance"},
     "pgo": {"tcgdex": "pgo", "cm": "PGO", "name": "Pokemon GO"},
     "swsh11": {"tcgdex": "swsh11", "cm": "LOR", "name": "Lost Origin"},
+    "lor": {"tcgdex": "swsh11", "cm": "LOR", "name": "Lost Origin"},
     "swsh12": {"tcgdex": "swsh12", "cm": "SIT", "name": "Silver Tempest"},
+    "sit": {"tcgdex": "swsh12", "cm": "SIT", "name": "Silver Tempest"},
     "swsh12.5": {"tcgdex": "swsh12.5", "cm": "CRZ", "name": "Crown Zenith"},
     "crz": {"tcgdex": "swsh12.5", "cm": "CRZ", "name": "Crown Zenith"},
 
@@ -209,17 +308,20 @@ UNIVERSAL_SET_MATRIX: Dict[str, Dict[str, str]] = {
     "sm7.5": {"tcgdex": "sm7.5", "cm": "DRM", "name": "Dragon Majesty"},
     "sm8": {"tcgdex": "sm8", "cm": "LOT", "name": "Lost Thunder"},
     "sm9": {"tcgdex": "sm9", "cm": "TEU", "name": "Team Up"},
+    "teu": {"tcgdex": "sm9", "cm": "TEU", "name": "Team Up"},
     "sm10": {"tcgdex": "sm10", "cm": "UNB", "name": "Unbroken Bonds"},
     "sm11": {"tcgdex": "sm11", "cm": "UNM", "name": "Unified Minds"},
     "unm": {"tcgdex": "sm11", "cm": "UNM", "name": "Unified Minds"},
     "sm11.5": {"tcgdex": "sm11.5", "cm": "HIF", "name": "Hidden Fates"},
     "sm12": {"tcgdex": "sm12", "cm": "CEC", "name": "Cosmic Eclipse"},
+    "cec": {"tcgdex": "sm12", "cm": "CEC", "name": "Cosmic Eclipse"},
 
     # ── XY SERIE (2013 – 2016) ──
     "xy1": {"tcgdex": "xy1", "cm": "XY", "name": "XY"},
     "xy2": {"tcgdex": "xy2", "cm": "FLF", "name": "Flashfire"},
     "xy3": {"tcgdex": "xy3", "cm": "FFI", "name": "Furious Fists"},
     "xy4": {"tcgdex": "xy4", "cm": "PHF", "name": "Phantom Forces"},
+    "phf": {"tcgdex": "xy4", "cm": "PHF", "name": "Phantom Forces"},
     "xy5": {"tcgdex": "xy5", "cm": "PRC", "name": "Primal Clash"},
     "dc": {"tcgdex": "dc1", "cm": "DCR", "name": "Double Crisis"},
     "xy6": {"tcgdex": "xy6", "cm": "ROS", "name": "Roaring Skies"},
@@ -230,8 +332,9 @@ UNIVERSAL_SET_MATRIX: Dict[str, Dict[str, str]] = {
     "xy10": {"tcgdex": "xy10", "cm": "FCO", "name": "Fates Collide"},
     "xy11": {"tcgdex": "xy11", "cm": "STS", "name": "Steam Siege"},
     "xy12": {"tcgdex": "xy12", "cm": "EVO", "name": "Evolutions"},
+    "evo": {"tcgdex": "xy12", "cm": "EVO", "name": "Evolutions"},
 
-    # ── BLACK & WHITE (2011 – 2013) ──
+    # ── BLACK & WHITE, HGSS, PLATINUM, DP, EX, VINTAGE ──
     "bw1": {"tcgdex": "bw1", "cm": "BLW", "name": "Black & White"},
     "bw2": {"tcgdex": "bw2", "cm": "EPO", "name": "Emerging Powers"},
     "bw3": {"tcgdex": "bw3", "cm": "NVI", "name": "Noble Victories"},
@@ -243,21 +346,15 @@ UNIVERSAL_SET_MATRIX: Dict[str, Dict[str, str]] = {
     "bw9": {"tcgdex": "bw9", "cm": "PLF", "name": "Plasma Freeze"},
     "bw10": {"tcgdex": "bw10", "cm": "PLB", "name": "Plasma Blast"},
     "bw11": {"tcgdex": "bw11", "cm": "LTR", "name": "Legendary Treasures"},
-
-    # ── CALL OF LEGENDS & HGSS (2010 – 2011) ──
     "col": {"tcgdex": "col1", "cm": "CL", "name": "Call of Legends"},
     "hgss1": {"tcgdex": "hgss1", "cm": "HS", "name": "HeartGold SoulSilver"},
     "hgss2": {"tcgdex": "hgss2", "cm": "UL", "name": "HS Unleashed"},
     "hgss3": {"tcgdex": "hgss3", "cm": "UD", "name": "HS Undaunted"},
     "hgss4": {"tcgdex": "hgss4", "cm": "TM", "name": "HS Triumphant"},
-
-    # ── PLATINUM (2009 – 2010) ──
     "pl1": {"tcgdex": "pl1", "cm": "PL", "name": "Platinum"},
     "pl2": {"tcgdex": "pl2", "cm": "RR", "name": "Rising Rivals"},
     "pl3": {"tcgdex": "pl3", "cm": "SV", "name": "Supreme Victors"},
     "pl4": {"tcgdex": "pl4", "cm": "AR", "name": "Arceus"},
-
-    # ── DIAMOND & PEARL (2007 – 2008) ──
     "dp1": {"tcgdex": "dp1", "cm": "DP", "name": "Diamond & Pearl"},
     "dp2": {"tcgdex": "dp2", "cm": "MT", "name": "Mysterious Treasures"},
     "dp3": {"tcgdex": "dp3", "cm": "SW", "name": "Secret Wonders"},
@@ -265,8 +362,6 @@ UNIVERSAL_SET_MATRIX: Dict[str, Dict[str, str]] = {
     "dp5": {"tcgdex": "dp5", "cm": "MD", "name": "Majestic Dawn"},
     "dp6": {"tcgdex": "dp6", "cm": "LA", "name": "Legends Awakened"},
     "dp7": {"tcgdex": "dp7", "cm": "SF", "name": "Stormfront"},
-
-    # ── EX SERIES (2003 – 2007) ──
     "ex1": {"tcgdex": "ex1", "cm": "RS", "name": "Ruby & Sapphire"},
     "ex2": {"tcgdex": "ex2", "cm": "SS", "name": "Sandstorm"},
     "ex3": {"tcgdex": "ex3", "cm": "DR", "name": "Dragon"},
@@ -283,13 +378,12 @@ UNIVERSAL_SET_MATRIX: Dict[str, Dict[str, str]] = {
     "ex14": {"tcgdex": "ex14", "cm": "CG", "name": "Crystal Guardians"},
     "ex15": {"tcgdex": "ex15", "cm": "DF", "name": "Dragon Frontiers"},
     "ex16": {"tcgdex": "ex16", "cm": "PK", "name": "Power Keepers"},
-
-    # ── E-SERIES & VINTAGE WIZARDS (1999 – 2003) ──
     "ecard1": {"tcgdex": "ecard1", "cm": "EXP", "name": "Expedition Base Set"},
     "ecard2": {"tcgdex": "ecard2", "cm": "AQ", "name": "Aquapolis"},
     "ecard3": {"tcgdex": "ecard3", "cm": "SK", "name": "Skyridge"},
     "lc": {"tcgdex": "lc", "cm": "LC", "name": "Legendary Collection"},
     "neo4": {"tcgdex": "neo4", "cm": "N4", "name": "Neo Destiny"},
+    "neo destiny": {"tcgdex": "neo4", "cm": "N4", "name": "Neo Destiny"},
     "neo3": {"tcgdex": "neo3", "cm": "N3", "name": "Neo Revelation"},
     "neo2": {"tcgdex": "neo2", "cm": "N2", "name": "Neo Discovery"},
     "neo1": {"tcgdex": "neo1", "cm": "N1", "name": "Neo Genesis"},
@@ -320,8 +414,16 @@ UNIVERSAL_SET_MATRIX: Dict[str, Dict[str, str]] = {
     "basep": {"tcgdex": "basep", "cm": "PR", "name": "Wizards Black Star Promos"}
 }
 
-def resolve_set_metadata(raw_set_code: Optional[str], raw_set_name: Optional[str], card_number: str, card_name: str) -> Tuple[Optional[str], Optional[str], str]:
+
+def resolve_set_metadata(
+    raw_set_code: Optional[str],
+    raw_set_name: Optional[str],
+    card_number: str,
+    set_total: Optional[str],
+    card_name: str
+) -> Tuple[Optional[str], Optional[str], str]:
     num_str = str(card_number).lower().strip()
+    tot_str = str(set_total or "").lower().strip().lstrip("0")
     s_code = str(raw_set_code or "").lower().strip()
     s_name = str(raw_set_name or "").lower().strip()
     c_name = str(card_name or "").lower().strip()
@@ -330,21 +432,39 @@ def resolve_set_metadata(raw_set_code: Optional[str], raw_set_name: Optional[str
     if "grey felt hat" in c_name or ("felt hat" in c_name and "85" in num_str):
         return ("svp", "SVP", "Scarlet & Violet Promos")
 
-    # 2. Phantasmal Flames
-    if "dewgong" in c_name and ("97" in num_str or "097" in num_str):
-        return ("me02", "PFL", "Phantasmal Flames")
-    if "pfl" in s_code or "phantasmal" in s_name or "094" in num_str:
-        return ("me02", "PFL", "Phantasmal Flames")
+    # 2. Directe Matrix Match op setCode (hoogste prioriteit)
+    if s_code in UNIVERSAL_SET_MATRIX:
+        entry = UNIVERSAL_SET_MATRIX[s_code]
+        return (entry["tcgdex"], entry["cm"], entry["name"])
 
-    # 3. Ascended Heroes (/217)
-    if "217" in num_str or "asc" in s_code or "ash" in s_code or "ascen" in s_name:
-        return ("me02.5", "ASC", "Ascended Heroes")
+    # 3. Directe Matrix Match op setName
+    if s_name in UNIVERSAL_SET_MATRIX:
+        entry = UNIVERSAL_SET_MATRIX[s_name]
+        return (entry["tcgdex"], entry["cm"], entry["name"])
 
-    # 4. 30th Celebration (/128)
-    if "30" in s_code or "30" in s_name or "128" in num_str:
-        return ("30th", "30C", "30th Celebration")
+    for _, entry in UNIVERSAL_SET_MATRIX.items():
+        if entry["name"].lower() == s_name:
+            return (entry["tcgdex"], entry["cm"], entry["name"])
 
-    # 5. Promos algemeen
+    # 4. Slimme fallback op setTotal (als vinger of glans op de setcode zat)
+    total_fallbacks = {
+        "217": ("me02.5", "ASC", "Ascended Heroes"),
+        "94": ("me02", "PFL", "Phantasmal Flames"),
+        "103": ("me03", "DTR", "Delta Reign"),
+        "80": ("me07", "FLO", "Flowing Fists"),
+        "128": ("30th", "30C", "30th Celebration"),
+        "131": ("sv08.5", "PRE", "Prismatic Evolutions"),
+        "191": ("sv08", "SSP", "Surging Sparks"),
+        "165": ("sv03.5", "MEW", "151"),
+        "193": ("sv02", "PAL", "Paldea Evolved"),
+        "197": ("sv03", "OBF", "Obsidian Flames"),
+        "102": ("base1", "BS", "Base Set"),
+        "130": ("base4", "B2", "Base Set 2"),
+    }
+    if tot_str in total_fallbacks and not s_code:
+        return total_fallbacks[tot_str]
+
+    # 5. Promo herkenning
     if "svp" in s_code or "promo" in s_name or "promo" in s_code:
         if "swsh" in s_name or "swsh" in s_code:
             return ("swshp", "SWSH", "SWSH Black Star Promos")
@@ -352,39 +472,54 @@ def resolve_set_metadata(raw_set_code: Optional[str], raw_set_name: Optional[str
             return ("smp", "SMP", "SM Black Star Promos")
         return ("svp", "SVP", "Scarlet & Violet Promos")
 
-    # 6. Vintage Base Set vs Base Set 2
+    # 6. Base Set vs Base Set 2
     if ("base" in s_name or "bs" in s_code) and "2" not in s_name and "2" not in s_code:
         return ("base1", "BS", "Base Set")
     if ("base" in s_name or "bs" in s_code) and ("2" in s_name or "b2" in s_code):
         return ("base4", "B2", "Base Set 2")
 
-    # 7. Universele Matrix Match
-    if s_code in UNIVERSAL_SET_MATRIX:
-        entry = UNIVERSAL_SET_MATRIX[s_code]
-        return (entry["tcgdex"], entry["cm"], entry["name"])
-
-    for k, entry in UNIVERSAL_SET_MATRIX.items():
-        if entry["name"].lower() == s_name:
-            return (entry["tcgdex"], entry["cm"], entry["name"])
-
-    clean_fallback_name = raw_set_name if raw_set_name and "onbekend" not in raw_set_name.lower() else "Pokémon Set"
+    clean_fallback_name = raw_set_name if raw_set_name and "onbekend" not in s_name else "Pokémon Set"
     return (s_code or None, s_code.upper() if s_code else None, clean_fallback_name)
 
-def generate_market_url(card_name: str, card_number: str, cm_code: Optional[str], set_name: Optional[str], is_graded: bool, grading_company: Optional[str], grade: Optional[str]) -> str:
-    clean_name = quote_plus(card_name)
-    clean_num = quote_plus(str(card_number).split("/")[0].strip().lstrip("0"))
+
+def generate_market_url(
+    card_name: str,
+    card_number: str,
+    cm_code: Optional[str],
+    language_code: str,
+    variant: str,
+    is_graded: bool,
+    grading_company: Optional[str],
+    grade: Optional[str]
+) -> str:
+    lang_upper = str(language_code or "EN").upper()
+    is_jp = lang_upper in ["JP", "JA"]
+    clean_num_raw = str(card_number).split("/")[0].strip()
+    clean_num = quote_plus(clean_num_raw.lstrip("0") or clean_num_raw)
+
+    name_for_query = card_name
+    if "master ball" in variant.lower() and "master ball" not in card_name.lower():
+        name_for_query = f"{card_name} Master Ball"
+    elif "1st edition" in variant.lower() and "1st" not in card_name.lower():
+        name_for_query = f"{card_name} 1st Edition"
 
     if is_graded:
+        prefix = "Pokemon Japanese " if is_jp else ""
         comp = quote_plus(grading_company or "PSA")
-        gr = quote_plus(str(grade or "9"))
-        return f"https://www.pricecharting.com/search-products?q={clean_name}+{clean_num}+{comp}+{gr}&type=prices"
+        gr = quote_plus(str(grade or "10"))
+        return f"https://www.pricecharting.com/search-products?q={quote_plus(prefix + name_for_query)}+{clean_num}+{comp}+{gr}&type=prices"
 
-    query_parts = [clean_name]
-    if cm_code in ["BS", "JU", "FO", "B2", "TR", "SVP", "30C", "ASC", "PFL"]:
+    query_parts = [quote_plus(name_for_query)]
+    if cm_code and not is_jp:
         query_parts.append(quote_plus(cm_code))
     query_parts.append(clean_num)
     search_query = "+".join(query_parts)
-    return f"https://www.cardmarket.com/en/Pokemon/Products/Search?searchString={search_query}&sellerCountry=17&minCondition=2"
+
+    # Cardmarket language=7 voor Japans, language=1 voor Engels
+    lang_param = "&language=7" if is_jp else "&language=1"
+    rev_param = "&isReverseHolo=Y" if variant.lower() == "reverse holo" else ""
+    return f"https://www.cardmarket.com/en/Pokemon/Products/Search?searchString={search_query}&sellerCountry=17&minCondition=2{lang_param}{rev_param}"
+
 
 def resolve_30th_celebration_pricing(card_number: str, card_name: str, rarity: str) -> Dict[str, Any]:
     num = str(card_number).split("/")[0].strip().lstrip("0")
@@ -395,18 +530,13 @@ def resolve_30th_celebration_pricing(card_number: str, card_name: str, rarity: s
         "149": {"low": 55.00, "trend": 38.65, "avg7": 54.66, "avg30": 76.65},
         "150": {"low": 65.00, "trend": 58.50, "avg7": 68.00, "avg30": 83.00},
         "151": {"low": 55.00, "trend": 48.00, "avg7": 56.00, "avg30": 73.00},
-        "152": {"low": 95.00, "trend": 88.00, "avg7": 105.00, "avg30": 135.00},
+        "152": {"low": 80.00, "trend": 85.00, "avg7": 88.00, "avg30": 115.00},
+        "154": {"low": 60.00, "trend": 64.00, "avg7": 68.00, "avg30": 82.00},
         "148": {"low": 22.00, "trend": 23.50, "avg7": 24.00, "avg30": 28.00},
         "147": {"low": 15.00, "trend": 17.00, "avg7": 16.50, "avg30": 20.00},
-        "146": {"low": 7.50,  "trend": 8.50,  "avg7": 8.00,  "avg30": 9.50},
-        "157": {"low": 220.00, "trend": 210.00, "avg7": 235.00, "avg30": 250.00},
-        "158": {"low": 260.00, "trend": 245.00, "avg7": 270.00, "avg30": 290.00},
-        "53":  {"low": 4.50,  "trend": 5.20,  "avg7": 5.00,  "avg30": 6.50},
-        "54":  {"low": 4.50,  "trend": 5.20,  "avg7": 5.00,  "avg30": 6.50},
-        "64":  {"low": 3.50,  "trend": 3.80,  "avg7": 3.60,  "avg30": 4.20},
-        "66":  {"low": 3.50,  "trend": 3.90,  "avg7": 3.80,  "avg30": 4.50},
-        "70":  {"low": 4.00,  "trend": 4.50,  "avg7": 4.20,  "avg30": 5.00},
-        "71":  {"low": 4.50,  "trend": 5.00,  "avg7": 4.80,  "avg30": 5.50},
+        "146": {"low": 7.50, "trend": 8.50, "avg7": 8.00, "avg30": 9.50},
+        "157": {"low": 40.00, "trend": 45.00, "avg7": 48.00, "avg30": 62.00},
+        "158": {"low": 240.00, "trend": 235.00, "avg7": 250.00, "avg30": 275.00},
     }
 
     if num in exact_map:
@@ -417,32 +547,22 @@ def resolve_30th_celebration_pricing(card_number: str, card_name: str, rarity: s
 
     if "classic" in r_lower or "classic" in c_lower:
         if "charizard" in c_lower:
-            return {"low": 85.00, "trend": 75.00, "avg7": 80.00, "avg30": 95.00, "official_set": "30th Celebration", "cm_url": None}
+            return {"low": 150.00, "trend": 145.00, "avg7": 152.00, "avg30": 170.00, "official_set": "30th Celebration", "cm_url": None}
         if "lugia" in c_lower:
-            return {"low": 110.00, "trend": 95.00, "avg7": 105.00, "avg30": 125.00, "official_set": "30th Celebration", "cm_url": None}
-        if "blastoise" in c_lower:
-            return {"low": 20.00, "trend": 18.00, "avg7": 19.00, "avg30": 22.00, "official_set": "30th Celebration", "cm_url": None}
-        if "venusaur" in c_lower:
-            return {"low": 18.00, "trend": 15.00, "avg7": 16.50, "avg30": 19.00, "official_set": "30th Celebration", "cm_url": None}
-        return {"low": 25.00, "trend": 20.00, "avg7": 22.00, "avg30": 26.00, "official_set": "30th Celebration", "cm_url": None}
+            return {"low": 180.00, "trend": 172.00, "avg7": 180.00, "avg30": 195.00, "official_set": "30th Celebration", "cm_url": None}
 
     if "special illustration" in r_lower:
         return {"low": 25.00, "trend": 22.00, "avg7": 24.00, "avg30": 28.00, "official_set": "30th Celebration", "cm_url": None}
     if "illustration" in r_lower:
         return {"low": 8.00, "trend": 7.50, "avg7": 8.00, "avg30": 9.00, "official_set": "30th Celebration", "cm_url": None}
-    if "pikachu" in r_lower:
-        return {"low": 5.00, "trend": 4.50, "avg7": 4.80, "avg30": 5.50, "official_set": "30th Celebration", "cm_url": None}
-    if "ex" in c_lower or "double rare" in r_lower:
-        return {"low": 3.00, "trend": 2.80, "avg7": 3.00, "avg30": 3.50, "official_set": "30th Celebration", "cm_url": None}
 
     return {"low": 1.20, "trend": 0.90, "avg7": 1.00, "avg30": 1.40, "official_set": "30th Celebration", "cm_url": None}
 
+
 def extract_pricecharting_price(prod_html: str, grade: Optional[str]) -> Optional[float]:
     """
-    Haalt de exacte veilingkoers op uit de PriceCharting product HTML.
-    Ondersteunt: PSA 10 (manual_only_price), Grade 9.5 (box_only_price),
-    Grade 9 (graded_price), Grade 8 (new_price), Grade 7 (complete_price).
-    Valt bij een graded slab NOOIT terug op de losse 'used_price'.
+    Geheugenveilige regex (begrensd op 350 tekens zonder zware backtracking)
+    zodat grote HTML-pagina's op Render nooit CPU/RAM pieken veroorzaken.
     """
     g = str(grade or "").strip().lower()
 
@@ -462,136 +582,195 @@ def extract_pricecharting_price(prod_html: str, grade: Optional[str]) -> Optiona
 
     for t_id in target_ids:
         alt_id = t_id.replace("_", "-")
-        patterns = [
-            rf'id=["\'](?:{t_id}|{alt_id})["\'][^>]*>[\s\S]*?\$([\d,]+\.?\d*)',
-            rf'class=["\'][^"\']*(?:{t_id}|{alt_id})[^"\']*["\'][^>]*>[\s\S]*?\$([\d,]+\.?\d*)',
-            rf'<td[^>]*id=["\'](?:{t_id}|{alt_id})["\'][^>]*>[\s\S]*?class=["\']price[^"\']*["\'][^>]*>[\s\S]*?\$([\d,]+\.?\d*)'
-        ]
-        for pat in patterns:
-            m = re.search(pat, prod_html, re.IGNORECASE)
-            if m:
-                try:
-                    val = float(m.group(1).replace(",", ""))
-                    if val > 0:
-                        return val
-                except ValueError:
-                    continue
+        pat = rf'(?:id|class)=["\'][^"\']*(?:{t_id}|{alt_id})[^"\']*["\'][^$]{{0,350}}\$([\d,]+\.?\d*)'
+        m = re.search(pat, prod_html, re.IGNORECASE)
+        if m:
+            try:
+                val = float(m.group(1).replace(",", ""))
+                if val > 0:
+                    return val
+            except ValueError:
+                continue
 
-    # Fallback patroon op tabeltekst bij gewijzigde DOM-structuur
     if "10" in g:
-        m = re.search(r'(?:PSA\s*10|Grade\s*10)[\s\S]*?class=["\']price[^"\']*["\'][^>]*>\s*\$([\d,]+\.?\d*)', prod_html, re.IGNORECASE)
+        m = re.search(r'(?:PSA\s*10|Grade\s*10)[^$]{0,280}\$([\d,]+\.?\d*)', prod_html, re.IGNORECASE)
         if m:
             return float(m.group(1).replace(",", ""))
     elif "9" in g:
-        m = re.search(r'(?:Grade\s*9|PSA\s*9)[\s\S]*?class=["\']price[^"\']*["\'][^>]*>\s*\$([\d,]+\.?\d*)', prod_html, re.IGNORECASE)
+        m = re.search(r'(?:Grade\s*9|PSA\s*9)[^$]{0,280}\$([\d,]+\.?\d*)', prod_html, re.IGNORECASE)
         if m:
             return float(m.group(1).replace(",", ""))
 
-    # Alleen voor RAW kaarten toestaan om used_price uit te lezen
     if not g:
-        m_raw = re.search(r'id=["\'](?:used_price|used-price|ungraded-price)["\'][^>]*>[\s\S]*?\$([\d,]+\.?\d*)', prod_html, re.IGNORECASE)
-        if not m_raw:
-            m_raw = re.search(r'class=["\']price js-price["\'][^>]*>[\s\S]*?\$([\d,]+\.?\d*)', prod_html, re.IGNORECASE)
+        m_raw = re.search(r'class=["\']price js-price["\'][^>]*>\s*\$([\d,]+\.?\d*)', prod_html, re.IGNORECASE)
         if m_raw:
             return float(m_raw.group(1).replace(",", ""))
 
     return None
 
-async def fetch_pricecharting_data(client: httpx.AsyncClient, card_name: str, card_number: str, set_name: str, grade: Optional[str]) -> Optional[Dict[str, Any]]:
-    clean_name = quote_plus(card_name)
+
+async def fetch_pricecharting_data(
+    client: httpx.AsyncClient,
+    card_name: str,
+    card_number: str,
+    set_name: str,
+    language_code: str,
+    variant: str,
+    grade: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    is_jp = str(language_code or "EN").upper() in ["JP", "JA"]
     num_raw = str(card_number).split("/")[0].strip()
-    clean_num = quote_plus(num_raw.lstrip("0") if num_raw.lstrip("0") else num_raw)
-    
+    clean_num = num_raw.lstrip("0") or num_raw
+
+    cache_key = f"pc:{card_name.lower()}:{clean_num}:{language_code}:{variant}:{grade or 'raw'}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    name_part = f"Japanese {card_name}" if is_jp else card_name
+    if "master ball" in variant.lower() and "master ball" not in name_part.lower():
+        name_part += " Master Ball"
+    elif "1st edition" in variant.lower() and "1st" not in name_part.lower():
+        name_part += " 1st Edition"
+
     queries = [
-        f"{clean_name}+{clean_num}",
-        f"{clean_name}+{clean_num}+{quote_plus(set_name)}"
+        f"{quote_plus(name_part)}+{quote_plus(clean_num)}+{quote_plus(set_name)}",
+        f"{quote_plus(name_part)}+{quote_plus(clean_num)}"
     ]
 
     headers = {
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "nl-NL,nl;q=0.9,en-US;q=0.8,en;q=0.7",
+        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+        "Accept": "text/html,application/xhtml+xml",
+        "Accept-Language": "nl-NL,nl;q=0.9,en-US;q=0.8",
     }
 
     for query in queries:
         search_url = f"https://www.pricecharting.com/search-products?q={query}&type=prices"
         try:
-            resp = await client.get(search_url, headers=headers, timeout=6.0, follow_redirects=True)
-            if resp.status_code == 200:
-                html = resp.text
-                final_url = str(resp.url)
-                prod_html = html
-                product_url = final_url
+            resp = await client.get(search_url, headers=headers, timeout=5.5)
+            if resp.status_code != 200:
+                continue
 
-                if "/game/pokemon-" not in final_url:
-                    product_match = re.search(r'href=["\'](/game/pokemon-[^"\']+)["\']', html)
-                    if product_match:
-                        product_url = f"https://www.pricecharting.com{product_match.group(1)}"
-                        prod_resp = await client.get(product_url, headers=headers, timeout=6.0, follow_redirects=True)
-                        if prod_resp.status_code == 200:
-                            prod_html = prod_resp.text
-                        else:
-                            continue
-                    else:
-                        continue
+            html = resp.text
+            final_url = str(resp.url)
+            prod_html = html
+            product_url = final_url
 
-                price_usd = extract_pricecharting_price(prod_html, grade)
+            if "/game/pokemon-" not in final_url:
+                # Kies bij voorkeur een Japanse of Engelse link passend bij de taal
+                links = re.findall(r'href=["\'](/game/pokemon-[^"\']+)["\']', html)
+                chosen_path = None
+                for link in links:
+                    if is_jp and "japanese" in link.lower():
+                        chosen_path = link
+                        break
+                    if not is_jp and "japanese" not in link.lower():
+                        chosen_path = link
+                        break
+                if not chosen_path and links:
+                    chosen_path = links[0]
 
-                if price_usd and price_usd > 0:
-                    price_eur = round(price_usd / 1.08, 2)
-                    return {
-                        "price_eur": price_eur,
-                        "product_url": product_url,
-                        "source": f"PriceCharting {'Slab Koers' if grade else 'Marktprijs'}"
-                    }
+                if not chosen_path:
+                    continue
+
+                product_url = f"https://www.pricecharting.com{chosen_path}"
+                prod_resp = await client.get(product_url, headers=headers, timeout=5.5)
+                if prod_resp.status_code == 200:
+                    prod_html = prod_resp.text
+                else:
+                    continue
+
+            price_usd = extract_pricecharting_price(prod_html, grade)
+            if price_usd and price_usd > 0:
+                price_eur = round(price_usd / 1.08, 2)
+                result = {
+                    "price_eur": price_eur,
+                    "product_url": product_url,
+                    "source": f"PriceCharting {'Slab Koers' if grade else 'Marktprijs'}"
+                }
+                cache_set(cache_key, result)
+                return result
         except Exception as e:
-            logger.warning(f"PriceCharting lookup uitzondering ({query}): {e}")
+            logger.debug(f"PriceCharting skip ({query}): {e}")
 
     return None
 
-async def fetch_tcgdex_resilient(client: httpx.AsyncClient, card_name: str, card_number: str, tcgdex_set_id: Optional[str], set_name: str) -> Optional[Dict[str, Any]]:
+
+def parse_tcgdex_pricing(data: Dict[str, Any], set_name: str) -> Optional[Dict[str, Any]]:
+    pricing = data.get("pricing", {}).get("cardmarket") or data.get("cardmarket", {}).get("prices") or {}
+    if not pricing:
+        return None
+
+    trend = pricing.get("trend") or pricing.get("trend-holo") or pricing.get("trendPrice")
+    low = pricing.get("low") or pricing.get("lowPrice")
+    avg1 = pricing.get("avg1")
+    avg7 = pricing.get("avg7")
+    avg30 = pricing.get("avg30")
+
+    rev_low = pricing.get("reverse-holo-low") or pricing.get("reverseHoloLow")
+    rev_trend = pricing.get("reverse-holo-trend") or pricing.get("reverseHoloTrend")
+    rev_avg7 = pricing.get("reverse-holo-avg7") or pricing.get("reverseHoloAvg7")
+
+    if not any([trend, avg30, low, avg7, avg1, rev_trend, rev_low]):
+        return None
+
+    return {
+        "trend": float(trend) if trend else None,
+        "low": float(low) if low else None,
+        "avg1": float(avg1) if avg1 else None,
+        "avg7": float(avg7) if avg7 else None,
+        "avg30": float(avg30) if avg30 else None,
+        "rev_low": float(rev_low) if rev_low else None,
+        "rev_trend": float(rev_trend) if rev_trend else None,
+        "rev_avg7": float(rev_avg7) if rev_avg7 else None,
+        "official_set": data.get("set", {}).get("name") or set_name,
+        "cm_url": data.get("cardmarket", {}).get("url")
+    }
+
+
+async def fetch_tcgdex_resilient(
+    client: httpx.AsyncClient,
+    card_name: str,
+    card_number: str,
+    tcgdex_set_id: Optional[str],
+    set_name: str,
+    language_code: str
+) -> Optional[Dict[str, Any]]:
+    # TCGdex Cardmarket prijzen gelden voor Westerse (EN/EU) sets, niet voor Japanse sets
+    if str(language_code or "EN").upper() in ["JP", "JA"]:
+        return None
+
     clean_num = str(card_number).split("/")[0].strip()
-    headers = {"Accept": "application/json", "User-Agent": "BRIMI-Scanner/5.7"}
+    cache_key = f"tcgdex:{tcgdex_set_id or 'any'}:{card_name.lower()}:{clean_num}"
+    cached = cache_get(cache_key)
+    if cached is not None:
+        return cached
 
+    headers = {"Accept": "application/json", "User-Agent": "BRIMI-Scanner/6.0"}
+
+    # Trap 1: Exacte match op setCode + cardNumber
     if tcgdex_set_id:
-        url_candidates = [
-            f"https://api.tcgdex.net/v2/en/cards/{tcgdex_set_id}-{clean_num}",
-            f"https://api.tcgdex.net/v2/en/cards/{tcgdex_set_id}-{clean_num.lstrip('0')}",
-            f"https://api.tcgdex.net/v2/en/cards/{tcgdex_set_id}-{clean_num.zfill(3)}"
-        ]
+        candidates = []
+        for variant_num in [clean_num, clean_num.lstrip("0"), clean_num.zfill(3)]:
+            url = f"https://api.tcgdex.net/v2/en/cards/{tcgdex_set_id}-{variant_num}"
+            if url not in candidates:
+                candidates.append(url)
 
-        for cand_url in url_candidates:
+        for cand_url in candidates:
             try:
-                resp = await client.get(cand_url, headers=headers, timeout=4.0)
+                resp = await client.get(cand_url, headers=headers, timeout=3.8)
                 if resp.status_code == 200:
-                    data = resp.json()
-                    pricing = data.get("pricing", {}).get("cardmarket") or data.get("cardmarket", {}).get("prices") or {}
-                    trend = pricing.get("trend") or pricing.get("trend-holo") or pricing.get("trendPrice")
-                    low = pricing.get("low") or pricing.get("lowPrice")
-                    avg1 = pricing.get("avg1")
-                    avg7 = pricing.get("avg7")
-                    avg30 = pricing.get("avg30")
-                    official_set = data.get("set", {}).get("name")
-
-                    if trend or avg30 or low or avg7 or avg1:
-                        val = float(trend or avg7 or avg30 or low or 0.0)
-                        if val < 0.20 and ("illustration" in set_name.lower() or "promo" in set_name.lower() or "secret" in set_name.lower()):
-                            continue
-                        return {
-                            "trend": float(trend) if trend else None,
-                            "low": float(low) if low else None,
-                            "avg1": float(avg1) if avg1 else None,
-                            "avg7": float(avg7) if avg7 else None,
-                            "avg30": float(avg30) if avg30 else None,
-                            "official_set": official_set or set_name,
-                            "cm_url": data.get("cardmarket", {}).get("url")
-                        }
+                    parsed = parse_tcgdex_pricing(resp.json(), set_name)
+                    if parsed:
+                        cache_set(cache_key, parsed)
+                        return parsed
             except Exception:
                 pass
 
+    # Trap 2: Fallback op Pokémon-naam + kaartnummer
     try:
         search_url = f"https://api.tcgdex.net/v2/en/cards?name={quote_plus(card_name)}"
-        resp = await client.get(search_url, headers=headers, timeout=4.5)
+        resp = await client.get(search_url, headers=headers, timeout=4.2)
         if resp.status_code == 200:
             cards = resp.json()
             if isinstance(cards, list):
@@ -602,92 +781,95 @@ async def fetch_tcgdex_resilient(client: httpx.AsyncClient, card_name: str, card
                         card_id = c.get("id")
                         c_resp = await client.get(f"https://api.tcgdex.net/v2/en/cards/{card_id}", headers=headers, timeout=3.5)
                         if c_resp.status_code == 200:
-                            data = c_resp.json()
-                            pricing = data.get("pricing", {}).get("cardmarket") or data.get("cardmarket", {}).get("prices") or {}
-                            trend = pricing.get("trend") or pricing.get("trend-holo")
-                            low = pricing.get("low")
-                            avg1 = pricing.get("avg1")
-                            avg7 = pricing.get("avg7")
-                            avg30 = pricing.get("avg30")
-                            if trend or avg30 or low or avg7:
-                                return {
-                                    "trend": float(trend) if trend else None,
-                                    "low": float(low) if low else None,
-                                    "avg1": float(avg1) if avg1 else None,
-                                    "avg7": float(avg7) if avg7 else None,
-                                    "avg30": float(avg30) if avg30 else None,
-                                    "official_set": data.get("set", {}).get("name") or set_name,
-                                    "cm_url": data.get("cardmarket", {}).get("url")
-                                }
+                            parsed = parse_tcgdex_pricing(c_resp.json(), set_name)
+                            if parsed:
+                                cache_set(cache_key, parsed)
+                                return parsed
     except Exception:
         pass
 
     return None
 
-def calculate_nl_lowest_price(tcgdex_data: Optional[Dict[str, Any]], pc_data: Optional[Dict[str, Any]], is_graded: bool) -> Tuple[float, str, Optional[float], Optional[float], Optional[float]]:
+
+def compute_best_eur(low_v: Optional[float], avg7_v: Optional[float], trend_v: Optional[float], avg30_v: Optional[float]) -> Optional[float]:
+    if low_v and trend_v and low_v >= (trend_v * 0.45):
+        return round(low_v, 2)
+    if avg7_v and avg7_v > 0:
+        return round(avg7_v, 2)
+    if trend_v and trend_v > 0:
+        return round(trend_v, 2)
+    if avg30_v and avg30_v > 0:
+        return round(avg30_v, 2)
+    if low_v and low_v > 0:
+        return round(low_v, 2)
+    return None
+
+
+def calculate_nl_lowest_price(
+    tcgdex_data: Optional[Dict[str, Any]],
+    pc_data: Optional[Dict[str, Any]],
+    variant: str,
+    language_code: str,
+    is_graded: bool
+) -> Tuple[float, str, Optional[float], Optional[float], Optional[float], Optional[float], Optional[float]]:
     if is_graded:
         if pc_data and pc_data.get("price_eur") and float(pc_data["price_eur"]) > 0:
             p = float(pc_data["price_eur"])
-            return (p, "PriceCharting Slab Koers", None, None, None)
-        return (0.0, "PriceCharting (Handmatig Invoeren)", None, None, None)
+            return (p, "PriceCharting Slab Koers", None, None, None, None, None)
+        return (0.0, "PriceCharting (Handmatig Invoeren)", None, None, None, None, None)
+
+    is_jp = str(language_code or "EN").upper() in ["JP", "JA"]
+    var_lower = (variant or "Normal").lower()
+    pc_val = pc_data.get("price_eur") if pc_data else None
+
+    # Voor Japanse kaarten of speciale Master Ball / 1st Ed varianten is PriceCharting specifieker
+    if is_jp or "master ball" in var_lower or "1st edition" in var_lower:
+        if pc_val and pc_val > 0:
+            label = "Japanse Marktkoers" if is_jp else f"{variant} Marktkoers"
+            return (round(pc_val, 2), label, None, None, None, round(pc_val, 2), None)
 
     low_val = tcgdex_data.get("low") if tcgdex_data else None
     trend_val = tcgdex_data.get("trend") if tcgdex_data else None
     avg7_val = tcgdex_data.get("avg7") if tcgdex_data else None
-    avg1_val = tcgdex_data.get("avg1") if tcgdex_data else None
     avg30_val = tcgdex_data.get("avg30") if tcgdex_data else None
-    pc_val = pc_data.get("price_eur") if pc_data else None
+
+    normal_eur = compute_best_eur(low_val, avg7_val, trend_val, avg30_val) if tcgdex_data else None
+    reverse_eur = compute_best_eur(
+        tcgdex_data.get("rev_low"),
+        tcgdex_data.get("rev_avg7"),
+        tcgdex_data.get("rev_trend"),
+        None
+    ) if tcgdex_data else None
+
+    # Als Reverse Holo is herkend en we hebben echte Reverse-data van Cardmarket:
+    if var_lower == "reverse holo" and reverse_eur and reverse_eur > 0:
+        return (reverse_eur, "Cardmarket NL Reverse Holo", tcgdex_data.get("rev_low"), tcgdex_data.get("rev_trend"), avg30_val, normal_eur, reverse_eur)
 
     final_price = 0.0
     price_source = ""
 
-    if pc_val and pc_val > 0:
-        if avg7_val and avg7_val > 0:
-            final_price = round(min(pc_val, avg7_val) if abs(pc_val - avg7_val) < (avg7_val * 0.4) else pc_val, 2)
-            price_source = "Cardmarket NL Laagste Vraagprijs"
-        elif low_val and low_val > (pc_val * 0.6):
-            final_price = round(low_val, 2)
-            price_source = "Cardmarket NL Bodem"
-        elif trend_val and trend_val > 0:
-            final_price = round(min(pc_val, max(trend_val, pc_val * 0.9)), 2)
-            price_source = "Cardmarket NL Vraagprijs"
-        else:
-            final_price = round(pc_val, 2)
-            price_source = "Cardmarket NL / PriceCharting Benchmark"
-
-    elif tcgdex_data and (low_val or avg7_val or trend_val or avg1_val or avg30_val):
-        if low_val and trend_val and low_val >= (trend_val * 0.45):
-            final_price = round(low_val, 2)
-            price_source = "Cardmarket NL Laagste Vraagprijs"
-        elif avg7_val and avg7_val > 0:
-            final_price = round(avg7_val, 2)
-            price_source = "Cardmarket NL Weekgemiddelde"
-        elif trend_val and trend_val > 0:
-            final_price = round(trend_val, 2)
-            price_source = "Cardmarket NL Trend"
-        elif avg1_val and avg1_val > 0:
-            final_price = round(avg1_val, 2)
-            price_source = "Cardmarket NL Dagkoers"
-        elif avg30_val and avg30_val > 0:
-            final_price = round(avg30_val, 2)
-            price_source = "Cardmarket NL 30d Gemiddelde"
-
+    if pc_val and pc_val > 0 and normal_eur and normal_eur > 0:
+        final_price = round(min(pc_val, normal_eur) if abs(pc_val - normal_eur) < (normal_eur * 0.45) else normal_eur, 2)
+        price_source = "Cardmarket NL Laagste Vraagprijs"
+    elif normal_eur and normal_eur > 0:
+        final_price = normal_eur
+        price_source = "Cardmarket NL Laagste Vraagprijs"
     elif pc_val and pc_val > 0:
         final_price = round(pc_val, 2)
         price_source = "Cardmarket NL / PriceCharting Benchmark"
-
     else:
         final_price = 0.0
         price_source = "Cardmarket NL (Handmatig Invoeren)"
 
-    return (final_price, price_source, low_val, trend_val, avg30_val)
+    return (final_price, price_source, low_val, trend_val, avg30_val, normal_eur or (final_price if final_price > 0 else None), reverse_eur)
+
 
 async def call_gemini_vision(image_base64: str, mime_type: str) -> str:
     api_keys = get_api_keys()
     if not api_keys:
         raise HTTPException(status_code=500, detail="Geen GEMINI_API_KEY geconfigureerd in Render.")
 
-    clean_base64 = re.sub(r"^data:image\/[a-zA-Z]+;base64,", "", image_base64).strip()
+    clean_base64 = re.sub(r"^data:image\/[a-zA-Z0-9+.-]+;base64,", "", image_base64).strip()
 
     payload = {
         "contents": [
@@ -706,53 +888,54 @@ async def call_gemini_vision(image_base64: str, mime_type: str) -> str:
         "generationConfig": {
             "temperature": 0.1,
             "maxOutputTokens": 2048,
-            "responseMimeType": "application/json"
+            "responseMimeType": "application/json",
+            "responseSchema": RESPONSE_SCHEMA
         }
     }
 
+    client = http_client or httpx.AsyncClient(timeout=25.0)
     last_error_msg = ""
-    async with httpx.AsyncClient(timeout=25.0) as client:
-        for key_idx, key in enumerate(api_keys):
-            headers = {
-                "Content-Type": "application/json",
-                "x-goog-api-key": key
-            }
 
-            model_pool = list(CANDIDATE_MODELS)
+    for key_idx, key in enumerate(api_keys):
+        headers = {
+            "Content-Type": "application/json",
+            "x-goog-api-key": key
+        }
 
-            for model_name in model_pool:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={key}"
-                try:
-                    logger.info(f"Scan uitvoeren met sleutel {key_idx + 1} op model {model_name}...")
-                    response = await client.post(url, headers=headers, json=payload)
+        for model_name in CANDIDATE_MODELS:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+            try:
+                logger.info(f"Scan op sleutel {key_idx + 1} met {model_name}...")
+                response = await client.post(url, headers=headers, json=payload, timeout=22.0)
 
-                    if response.status_code == 200:
-                        data = response.json()
-                        candidates = data.get("candidates", [])
-                        if candidates:
-                            content = candidates[0].get("content", {})
-                            parts = content.get("parts", [])
-                            if parts and "text" in parts[0]:
-                                return parts[0]["text"]
+                if response.status_code == 200:
+                    data = response.json()
+                    candidates = data.get("candidates", [])
+                    if candidates:
+                        parts = candidates[0].get("content", {}).get("parts", [])
+                        if parts and "text" in parts[0]:
+                            return parts[0]["text"]
 
-                        feedback = data.get("promptFeedback", {})
-                        block_reason = feedback.get("blockReason")
-                        if block_reason:
-                            last_error_msg = f"Google Safety ({block_reason})"
-                            continue
-
-                    elif response.status_code == 429:
-                        last_error_msg = f"Sleutel {key_idx + 1} limiet bereikt (HTTP 429)"
-                        logger.warning(last_error_msg)
-                        break
-                    elif response.status_code == 404:
+                    block_reason = data.get("promptFeedback", {}).get("blockReason")
+                    if block_reason:
+                        last_error_msg = f"Safety ({block_reason})"
                         continue
-                    else:
-                        last_error_msg = f"{model_name} (HTTP {response.status_code})"
-                except Exception as ex:
-                    last_error_msg = f"{model_name} Netwerkfout: {str(ex)}"
 
-    raise HTTPException(status_code=502, detail=f"AI Analyse niet gelukt ({last_error_msg}). Probeer het over een minuutje nogmaals.")
+                elif response.status_code == 429:
+                    last_error_msg = f"Sleutel {key_idx + 1} rate limit (429)"
+                    logger.warning(last_error_msg)
+                    break
+                elif response.status_code in (400, 404):
+                    # Mocht een preview-model tijdelijk wijzigen, schakel direct door naar volgende model
+                    last_error_msg = f"{model_name} ({response.status_code})"
+                    continue
+                else:
+                    last_error_msg = f"{model_name} (HTTP {response.status_code})"
+            except Exception as ex:
+                last_error_msg = f"{model_name} fout: {str(ex)}"
+
+    raise HTTPException(status_code=502, detail=f"AI Analyse niet gelukt ({last_error_msg}). Probeer het zo nogmaals.")
+
 
 def parse_ai_json(raw_text: str) -> List[Dict[str, Any]]:
     cleaned = raw_text.strip()
@@ -763,117 +946,130 @@ def parse_ai_json(raw_text: str) -> List[Dict[str, Any]]:
         parsed = json.loads(cleaned)
         if isinstance(parsed, list):
             return parsed
-        elif isinstance(parsed, dict):
+        if isinstance(parsed, dict):
             return [parsed]
     except Exception:
         pass
 
-    start = cleaned.find("[")
-    end = cleaned.rfind("]")
+    start, end = cleaned.find("["), cleaned.rfind("]")
     if start != -1 and end != -1:
         try:
-            parsed = json.loads(cleaned[start:end+1])
+            parsed = json.loads(cleaned[start:end + 1])
             if isinstance(parsed, list):
                 return parsed
         except Exception:
             pass
 
-    start_obj = cleaned.find("{")
-    end_obj = cleaned.rfind("}")
-    if start_obj != -1 and end_obj != -1:
-        try:
-            parsed = json.loads(cleaned[start_obj:end_obj+1])
-            if isinstance(parsed, dict):
-                return [parsed]
-        except Exception:
-            pass
-
     return []
+
 
 @app.get("/")
 def read_root():
     return {
         "status": "online",
         "app": "BRIMI Universal Precision Scanner API",
-        "version": "5.7.0",
+        "version": "6.0.0",
         "matrix_sets": len(UNIVERSAL_SET_MATRIX),
+        "cache_entries": len(PRICE_CACHE),
         "keep_alive": "enabled"
     }
 
+
 @app.get("/ping")
 def ping_endpoint():
-    return {
-        "status": "ok",
-        "service": "BRIMI Scanner API",
-        "active": True
-    }
+    return {"status": "ok", "service": "BRIMI Scanner API", "version": "6.0.0"}
+
 
 @app.post("/api/scan", response_model=List[CardResult])
 async def scan_cards(request: ScanRequest):
-    raw_ai_text = await call_gemini_vision(request.image_base64, request.mime_type or "image/jpeg")
-    cards_data = parse_ai_json(raw_ai_text)
+    try:
+        raw_ai_text = await call_gemini_vision(request.image_base64, request.mime_type or "image/jpeg")
+    finally:
+        # Geef grote base64-string direct vrij voor Render's 512MB RAM limiet
+        request.image_base64 = ""
+        gc.collect()
 
+    cards_data = parse_ai_json(raw_ai_text)
     if not cards_data:
-        raise HTTPException(status_code=422, detail="Geen Pokémon kaart herkend op de foto. Zorg voor goed licht en een scherpe foto.")
+        raise HTTPException(status_code=422, detail="Geen Pokémon kaart herkend op de foto. Zorg voor goed licht en vermijd felle reflectie op het nummer.")
+
+    client = http_client
+    tcgdex_tasks = []
+    pc_tasks = []
+
+    for c in cards_data:
+        c_name = str(c.get("cardName") or "").strip()
+        raw_num = str(c.get("cardNumber") or "").strip()
+        c_num = raw_num.split("/")[0].strip() if "/" in raw_num else raw_num
+        c_tot = c.get("setTotal") or (raw_num.split("/")[1].strip() if "/" in raw_num else None)
+        c["cardNumber"] = c_num
+        c["setTotal"] = c_tot
+
+        lang_code = str(c.get("languageCode") or "EN").upper()
+        variant = str(c.get("variant") or "Normal")
+        c_grade = c.get("grade")
+        is_gr = bool(c.get("isGraded", False))
+
+        tcgdex_id, cm_code, clean_sname = resolve_set_metadata(c.get("setCode"), c.get("setName"), c_num, c_tot, c_name)
+        c["_resolved"] = (tcgdex_id, cm_code, clean_sname)
+
+        if is_gr:
+            tcgdex_tasks.append(asyncio.sleep(0, result=None))
+            pc_tasks.append(fetch_pricecharting_data(client, c_name, c_num, clean_sname, lang_code, variant, c_grade))
+        else:
+            tcgdex_tasks.append(fetch_tcgdex_resilient(client, c_name, c_num, tcgdex_id, clean_sname, lang_code))
+            pc_tasks.append(fetch_pricecharting_data(client, c_name, c_num, clean_sname, lang_code, variant, None))
+
+    tcgdex_results, pc_results = await asyncio.gather(
+        asyncio.gather(*tcgdex_tasks, return_exceptions=True),
+        asyncio.gather(*pc_tasks, return_exceptions=True)
+    )
 
     results: List[CardResult] = []
-
-    async with httpx.AsyncClient(follow_redirects=True) as client:
-        tcgdex_tasks = []
-        pc_tasks = []
-
-        for c in cards_data:
-            c_name = c.get("cardName", "")
-            c_num = str(c.get("cardNumber", ""))
-            c_set_raw = c.get("setCode")
-            c_sname_raw = c.get("setName")
-            c_grade = c.get("grade")
-            is_gr = bool(c.get("isGraded", False))
-
-            tcgdex_id, cm_code, clean_sname = resolve_set_metadata(c_set_raw, c_sname_raw, c_num, c_name)
-
-            if is_gr:
-                tcgdex_tasks.append(asyncio.sleep(0, result=None))
-                pc_tasks.append(fetch_pricecharting_data(client, c_name, c_num, clean_sname, c_grade))
-            else:
-                tcgdex_tasks.append(fetch_tcgdex_resilient(client, c_name, c_num, tcgdex_id, clean_sname))
-                pc_tasks.append(fetch_pricecharting_data(client, c_name, c_num, clean_sname, None))
-
-        tcgdex_results = await asyncio.gather(*tcgdex_tasks, return_exceptions=True)
-        pc_results = await asyncio.gather(*pc_tasks, return_exceptions=True)
-
     for i, c in enumerate(cards_data):
         tcgdex_data = tcgdex_results[i] if (i < len(tcgdex_results) and isinstance(tcgdex_results[i], dict)) else None
         pc_data = pc_results[i] if (i < len(pc_results) and isinstance(pc_results[i], dict)) else None
 
         is_graded = bool(c.get("isGraded", False))
-        c_name_val = c.get("cardName", "Pokémon Kaart")
-        c_num_val = str(c.get("cardNumber", "?"))
-        c_rarity_val = c.get("rarity", "Normaal")
+        c_name_val = c.get("cardName") or "Pokémon Kaart"
+        c_num_val = str(c.get("cardNumber") or "?")
+        c_rarity_val = c.get("rarity") or "Normaal"
+        c_variant_val = c.get("variant") or "Normal"
+        c_lang_code = str(c.get("languageCode") or "EN").upper()
         c_grade_val = c.get("grade")
+        c_conf = float(c.get("confidence") if c.get("confidence") is not None else 0.95)
 
-        tcgdex_id, cm_code, resolved_set_name = resolve_set_metadata(c.get("setCode"), c.get("setName"), c_num_val, c_name_val)
+        tcgdex_id, cm_code, resolved_set_name = c.get("_resolved", (None, None, "Pokémon Set"))
 
-        if (cm_code == "30C" or "30th" in resolved_set_name.lower()) and not tcgdex_data:
+        if (cm_code == "30C" or "30th" in resolved_set_name.lower()) and not tcgdex_data and c_lang_code == "EN":
             tcgdex_data = resolve_30th_celebration_pricing(c_num_val, c_name_val, c_rarity_val)
 
-        market_url = generate_market_url(c_name_val, c_num_val, cm_code, resolved_set_name, is_graded, c.get("gradingCompany"), c_grade_val)
-        if tcgdex_data and tcgdex_data.get("cm_url"):
+        market_url = generate_market_url(
+            c_name_val, c_num_val, cm_code, c_lang_code, c_variant_val,
+            is_graded, c.get("gradingCompany"), c_grade_val
+        )
+        if tcgdex_data and tcgdex_data.get("cm_url") and c_lang_code == "EN" and c_variant_val.lower() not in ["master ball", "1st edition"]:
             market_url = tcgdex_data["cm_url"]
-        elif pc_data and pc_data.get("product_url") and is_graded:
+        elif pc_data and pc_data.get("product_url") and (is_graded or c_lang_code in ["JP", "JA"]):
             market_url = pc_data["product_url"]
 
         if tcgdex_data and tcgdex_data.get("official_set"):
             resolved_set_name = tcgdex_data["official_set"]
 
-        final_price, price_source, low_price_eur, trend_price_eur, avg30_eur = calculate_nl_lowest_price(
-            tcgdex_data, pc_data, is_graded
-        )
+        (
+            final_price,
+            price_source,
+            low_price_eur,
+            trend_price_eur,
+            avg30_eur,
+            normal_eur,
+            reverse_eur
+        ) = calculate_nl_lowest_price(tcgdex_data, pc_data, c_variant_val, c_lang_code, is_graded)
 
         cert_num = c.get("certNumber")
         cert_url = None
         if cert_num and is_graded:
-            comp_upper = str(c.get("gradingCompany", "")).upper()
+            comp_upper = str(c.get("gradingCompany") or "").upper()
             if "PSA" in comp_upper:
                 cert_url = f"https://www.psacard.com/cert/{cert_num}"
             elif "CGC" in comp_upper:
@@ -885,9 +1081,11 @@ async def scan_cards(request: ScanRequest):
             setTotal=c.get("setTotal"),
             setCode=cm_code or c.get("setCode"),
             setName=resolved_set_name,
-            language=c.get("language", "Engels"),
-            languageCode=c.get("languageCode", "EN"),
+            language=c.get("language") or ("Japans" if c_lang_code == "JP" else "Engels"),
+            languageCode=c_lang_code,
             rarity=c_rarity_val,
+            variant=c_variant_val,
+            confidence=round(max(0.0, min(1.0, c_conf)), 2),
             condition="Near Mint (NM)" if not is_graded else f"{c.get('gradingCompany', 'Slab')} {c.get('grade', '')}".strip(),
             isGraded=is_graded,
             gradingCompany=c.get("gradingCompany"),
@@ -896,6 +1094,8 @@ async def scan_cards(request: ScanRequest):
             certUrl=cert_url,
             currentPrice=final_price,
             basePriceNM=final_price,
+            normalPriceEUR=normal_eur,
+            reversePriceEUR=reverse_eur,
             estimatedPriceEUR=final_price,
             lowPriceEUR=low_price_eur,
             trendPriceEUR=trend_price_eur,
