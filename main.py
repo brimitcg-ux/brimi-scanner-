@@ -163,7 +163,8 @@ Identificeer ALLE Pokémon-kaarten op de foto razendsnel en met uiterste precisi
 - SWORD & SHIELD (2020–2023):
   * /203 = Evolving Skies ("EVS"), /264 = Fusion Strike ("FST"), /198 = Chilling Reign ("CRE"), /196 = Lost Origin ("LOR"), /195 = Silver Tempest ("SIT"), /172 = Brilliant Stars ("BRS"), /189 = Astral Radiance ("ASR"), Crown Zenith = "CRZ".
 - SCARLET & VIOLET / MEGA EVOLUTION (2023–2027):
-  * Lees de 3-letterige setcode linksonder exact af: SVI, PAL, OBF, MEW (151), PAR, PAF, TEF, TWM, SFA, SCR, SSP, PRE, JTG, DRI, BLK, WHT, ME01, PFL, ASC, DTR, FLO, 30C.
+  * Lees de 3-letterige setcode linksonder exact af: SVI, PAL, OBF, MEW (151), PAR, PAF, TEF, TWM, SFA (/064), SCR (/142), SSP (/191), PRE (/131), JTG (/159), DRI (/182), BLK (Black Bolt, /086), WHT (White Flare, /086), ME01, PFL (/094), ASC (/217), DTR (/103), FLO (/080), 30C (/128).
+  * LET OP bij noemer "/086": dit is ALTIJD Black Bolt ("BLK") of White Flare ("WHT"), NOOIT Stellar Crown ("SCR", want SCR is /142)!
   * "Pikachu with Grey Felt Hat" is ALTIJD `setCode` = "SVP", `setName` = "Scarlet & Violet Promos", `cardNumber` = "085".
 
 3. VARIANT, TAAL & SLABS:
@@ -402,6 +403,20 @@ def resolve_set_metadata(
     if "grey felt hat" in c_name or ("felt hat" in c_name and "85" in num_str):
         return ("svp", "SVP", "Scarlet & Violet Promos")
 
+    # Bescherming tegen leesfout door glans op sleeve: /086 is altijd White Flare of Black Bolt (nooit SCR /142)
+    if tot_str == "86" and not is_jp and s_code not in ("wht", "blk"):
+        return (None, None, "Unova Set")
+
+    # Controleer of gelezen setcode niet botst met een bekende afwijkende setTotal
+    known_code_totals = {
+        "scr": "142", "ssp": "191", "pre": "131", "obf": "197",
+        "pal": "193", "twm": "167", "tef": "162", "par": "182", "sfa": "64"
+    }
+    if not is_jp and s_code in known_code_totals and tot_str and tot_str.isdigit():
+        if known_code_totals[s_code] != tot_str:
+            s_code = ""
+            s_name = ""
+
     if s_code in UNIVERSAL_SET_MATRIX:
         entry = UNIVERSAL_SET_MATRIX[s_code]
         return (entry["tcgdex"], entry["cm"], entry["name"])
@@ -423,6 +438,11 @@ def resolve_set_metadata(
         "128": ("30th", "30C", "30th Celebration"),
         "131": ("sv08.5", "PRE", "Prismatic Evolutions"),
         "191": ("sv08", "SSP", "Surging Sparks"),
+        "142": ("sv07", "SCR", "Stellar Crown"),
+        "64": ("sv06.5", "SFA", "Shrouded Fable"),
+        "167": ("sv06", "TWM", "Twilight Masquerade"),
+        "162": ("sv05", "TEF", "Temporal Forces"),
+        "91": ("sv04.5", "PAF", "Paldean Fates"),
         "165": ("sv03.5", "MEW", "151"),
         "193": ("sv02", "PAL", "Paldea Evolved"),
         "197": ("sv03", "OBF", "Obsidian Flames"),
@@ -590,10 +610,14 @@ async def fetch_pricecharting_data(
     num_raw = str(card_number).split("/")[0].strip()
     clean_num = num_raw.lstrip("0") or num_raw
 
-    cache_key = f"pc:{card_name.lower()}:{clean_num}:{language_code}:{variant}:{grade or 'raw'}"
+    cache_key = f"pc:{card_name.lower()}:{clean_num}:{set_name.lower()}:{language_code}:{variant}:{grade or 'raw'}"
     cached = cache_get(cache_key)
     if cached is not None:
         return cached
+
+    # Eerste kernwoord van de Pokémon voor URL-verificatie (voorkomt verkeerde kaart-match)
+    core_words = [w for w in re.split(r"[^a-z0-9]+", card_name.lower()) if len(w) >= 3 and w not in ("mega", "dark", "light", "team", "origin", "forme")]
+    core_slug = core_words[0] if core_words else ""
 
     name_part = f"Japanese {card_name}" if is_jp else card_name
     if "master ball" in variant.lower() and "master ball" not in name_part.lower():
@@ -601,10 +625,10 @@ async def fetch_pricecharting_data(
     elif "1st edition" in variant.lower() and "1st" not in name_part.lower():
         name_part += " 1st Edition"
 
-    queries = [
-        f"{quote_plus(name_part)}+{quote_plus(clean_num)}+{quote_plus(set_name)}",
-        f"{quote_plus(name_part)}+{quote_plus(clean_num)}"
-    ]
+    queries = []
+    if set_name and set_name not in ("Pokémon Set", "Unova Set"):
+        queries.append(f"{quote_plus(name_part)}+{quote_plus(clean_num)}+{quote_plus(set_name)}")
+    queries.append(f"{quote_plus(name_part)}+{quote_plus(clean_num)}")
 
     headers = {
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
@@ -628,14 +652,15 @@ async def fetch_pricecharting_data(
                 links = re.findall(r'href=["\'](/game/pokemon-[^"\']+)["\']', html)
                 chosen_path = None
                 for link in links:
-                    if is_jp and "japanese" in link.lower():
+                    l_low = link.lower()
+                    if core_slug and core_slug not in l_low:
+                        continue
+                    if is_jp and "japanese" in l_low:
                         chosen_path = link
                         break
-                    if not is_jp and "japanese" not in link.lower():
+                    if not is_jp and "japanese" not in l_low:
                         chosen_path = link
                         break
-                if not chosen_path and links:
-                    chosen_path = links[0]
                 if not chosen_path:
                     continue
 
@@ -644,6 +669,9 @@ async def fetch_pricecharting_data(
                 if prod_resp.status_code == 200:
                     prod_html = prod_resp.text
                 else:
+                    continue
+            else:
+                if core_slug and core_slug not in final_url.lower():
                     continue
 
             price_usd = extract_pricecharting_price(prod_html, grade)
@@ -671,10 +699,43 @@ async def fetch_pricecharting_data(
     return None
 
 
-def parse_tcgdex_pricing(data: Dict[str, Any], set_name: str) -> Optional[Dict[str, Any]]:
+def card_names_match(expected_name: str, api_name: str) -> bool:
+    """Controleert of de gevonden kaart in TCGdex echt dezelfde Pokémon is als op de foto."""
+    if not expected_name or not api_name:
+        return True
+    clean_exp = re.sub(r"\b(ex|gx|vmax|vstar|v|lv\.x|break|star)\b", "", expected_name.lower())
+    clean_api = re.sub(r"\b(ex|gx|vmax|vstar|v|lv\.x|break|star)\b", "", api_name.lower())
+    exp_tokens = [t for t in re.split(r"[^a-z0-9]+", clean_exp) if len(t) >= 3]
+    api_tokens = [t for t in re.split(r"[^a-z0-9]+", clean_api) if len(t) >= 3]
+    if not exp_tokens or not api_tokens:
+        return True
+    return any(t in clean_api for t in exp_tokens) or any(t in clean_exp for t in api_tokens)
+
+
+def map_tcgdex_set_to_cm(tcgdex_set_id: Optional[str]) -> Optional[str]:
+    if not tcgdex_set_id:
+        return None
+    sid = tcgdex_set_id.lower().strip()
+    for _, entry in UNIVERSAL_SET_MATRIX.items():
+        if entry["tcgdex"].lower() == sid:
+            return entry["cm"]
+    return None
+
+
+def parse_tcgdex_pricing(data: Dict[str, Any], set_name: str, expected_rarity: str = "") -> Optional[Dict[str, Any]]:
+    official_set = data.get("set", {}).get("name") or set_name
+    official_set_id = data.get("set", {}).get("id")
+    resolved_cm = map_tcgdex_set_to_cm(official_set_id)
+
     pricing = data.get("pricing", {}).get("cardmarket") or data.get("cardmarket", {}).get("prices") or {}
     if not pricing:
-        return None
+        return {
+            "trend": None, "low": None, "avg1": None, "avg7": None, "avg30": None,
+            "rev_low": None, "rev_trend": None,
+            "official_set": official_set,
+            "resolved_cm": resolved_cm,
+            "cm_url": data.get("cardmarket", {}).get("url")
+        }
 
     trend = pricing.get("trend") or pricing.get("trend-holo") or pricing.get("trendPrice")
     low = pricing.get("low") or pricing.get("lowPrice")
@@ -685,8 +746,18 @@ def parse_tcgdex_pricing(data: Dict[str, Any], set_name: str) -> Optional[Dict[s
     rev_low = pricing.get("reverse-holo-low") or pricing.get("reverseHoloLow")
     rev_trend = pricing.get("reverse-holo-trend") or pricing.get("reverseHoloTrend")
 
-    if not any([trend, avg30, low, avg7, avg1, rev_trend, rev_low]):
-        return None
+    # Bescherming tegen €0.02 foutdata op Illustration Rares / Secret Rares
+    rar_check = f"{expected_rarity} {data.get('rarity', '')}".lower()
+    is_high_rarity = any(k in rar_check for k in ["illustration", "secret", "hyper", "special", "ultra", "vmax", "vstar"])
+    best_val = max([float(x) for x in [trend, avg7, avg30, low] if x] or [0.0])
+    if is_high_rarity and best_val < 0.40:
+        return {
+            "trend": None, "low": None, "avg1": None, "avg7": None, "avg30": None,
+            "rev_low": None, "rev_trend": None,
+            "official_set": official_set,
+            "resolved_cm": resolved_cm,
+            "cm_url": data.get("cardmarket", {}).get("url")
+        }
 
     return {
         "trend": float(trend) if trend else None,
@@ -696,7 +767,8 @@ def parse_tcgdex_pricing(data: Dict[str, Any], set_name: str) -> Optional[Dict[s
         "avg30": float(avg30) if avg30 else None,
         "rev_low": float(rev_low) if rev_low else None,
         "rev_trend": float(rev_trend) if rev_trend else None,
-        "official_set": data.get("set", {}).get("name") or set_name,
+        "official_set": official_set,
+        "resolved_cm": resolved_cm,
         "cm_url": data.get("cardmarket", {}).get("url")
     }
 
@@ -707,7 +779,8 @@ async def fetch_tcgdex_resilient(
     card_number: str,
     tcgdex_set_id: Optional[str],
     set_name: str,
-    language_code: str
+    language_code: str,
+    expected_rarity: str = ""
 ) -> Optional[Dict[str, Any]]:
     if str(language_code or "EN").upper() in ["JP", "JA"]:
         return None
@@ -718,7 +791,7 @@ async def fetch_tcgdex_resilient(
     if cached is not None:
         return cached
 
-    headers = {"Accept": "application/json", "User-Agent": "BRIMI-Scanner/6.2"}
+    headers = {"Accept": "application/json", "User-Agent": "BRIMI-Scanner/6.3"}
 
     if tcgdex_set_id:
         candidates = []
@@ -731,13 +804,19 @@ async def fetch_tcgdex_resilient(
             try:
                 resp = await client.get(cand_url, headers=headers, timeout=3.5)
                 if resp.status_code == 200:
-                    parsed = parse_tcgdex_pricing(resp.json(), set_name)
+                    card_json = resp.json()
+                    # Verifieer dat de kaartnaam overeenkomt (voorkomt dat bijv. SCR #139 Trainer gepakt wordt i.p.v. WHT #139 Scrafty!)
+                    if not card_names_match(card_name, card_json.get("name", "")):
+                        logger.info(f"Set-mismatch genegeerd: {cand_url} is '{card_json.get('name')}' i.p.v. '{card_name}'")
+                        break
+                    parsed = parse_tcgdex_pricing(card_json, set_name, expected_rarity)
                     if parsed:
                         cache_set(cache_key, parsed)
                         return parsed
             except Exception:
                 pass
 
+    # Automatische fallback op Pokémon-naam + kaartnummer (herstelt ook direct verkeerd gelezen setcodes zoals WHT vs BLK!)
     try:
         search_url = f"https://api.tcgdex.net/v2/en/cards?name={quote_plus(card_name)}"
         resp = await client.get(search_url, headers=headers, timeout=3.8)
@@ -747,11 +826,14 @@ async def fetch_tcgdex_resilient(
                 num_plain = clean_num.lstrip("0")
                 for c in cards:
                     c_local = str(c.get("localId", "")).strip().lstrip("0")
-                    if c_local == num_plain or clean_num in str(c.get("localId", "")):
+                    if c_local == num_plain or clean_num == str(c.get("localId", "")).strip():
                         card_id = c.get("id")
                         c_resp = await client.get(f"https://api.tcgdex.net/v2/en/cards/{card_id}", headers=headers, timeout=3.2)
                         if c_resp.status_code == 200:
-                            parsed = parse_tcgdex_pricing(c_resp.json(), set_name)
+                            card_json = c_resp.json()
+                            if not card_names_match(card_name, card_json.get("name", "")):
+                                continue
+                            parsed = parse_tcgdex_pricing(card_json, set_name, expected_rarity)
                             if parsed:
                                 cache_set(cache_key, parsed)
                                 return parsed
@@ -992,7 +1074,7 @@ async def scan_cards(request: ScanRequest):
             tcgdex_tasks.append(asyncio.sleep(0, result=None))
             pc_tasks.append(fetch_pricecharting_data(client, c_name, c_num, clean_sname, lang_code, variant, c_grade))
         else:
-            tcgdex_tasks.append(fetch_tcgdex_resilient(client, c_name, c_num, tcgdex_id, clean_sname, lang_code))
+            tcgdex_tasks.append(fetch_tcgdex_resilient(client, c_name, c_num, tcgdex_id, clean_sname, lang_code, str(c.get("rarity") or "")))
             pc_tasks.append(fetch_pricecharting_data(client, c_name, c_num, clean_sname, lang_code, variant, None))
 
     tcgdex_results, pc_results = await asyncio.gather(
@@ -1016,8 +1098,14 @@ async def scan_cards(request: ScanRequest):
 
         tcgdex_id, cm_code, resolved_set_name = c.get("_resolved", (None, None, "Pokémon Set"))
 
-        if (cm_code == "30C" or "30th" in resolved_set_name.lower()) and not tcgdex_data and c_lang_code == "EN":
+        if tcgdex_data and tcgdex_data.get("resolved_cm"):
+            cm_code = tcgdex_data["resolved_cm"]
+
+        if (cm_code == "30C" or "30th" in resolved_set_name.lower()) and not (tcgdex_data and tcgdex_data.get("trend")) and c_lang_code == "EN":
             tcgdex_data = resolve_30th_celebration_pricing(c_num_val, c_name_val, c_rarity_val)
+
+        if tcgdex_data and tcgdex_data.get("official_set"):
+            resolved_set_name = tcgdex_data["official_set"]
 
         market_url = generate_market_url(
             c_name_val, c_num_val, cm_code or c.get("setCode"), c_lang_code, c_variant_val,
