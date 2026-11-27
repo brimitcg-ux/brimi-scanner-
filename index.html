@@ -187,7 +187,7 @@
                             Maak een foto of kies uit bibliotheek
                         </p>
                         <p class="text-xs text-brand-textMuted font-medium">
-                            Herkent singles, Reverse/Master Ball holo's, stapels en slabs
+                            Herkent singles, stapels kaarten en slabs (PSA / CGC / BGS)
                         </p>
                     </div>
 
@@ -281,9 +281,9 @@
                         <i class="fa-solid fa-bolt"></i>
                     </div>
                     <div class="space-y-1">
-                        <h4 class="text-sm font-extrabold text-white">Cardmarket NL & Variant-Scheiding</h4>
+                        <h4 class="text-sm font-extrabold text-white">Cardmarket NL Laagste Vraagprijs</h4>
                         <p class="text-xs text-brand-textMuted font-medium leading-relaxed">
-                            Onderscheidt direct Normaal, Reverse Holo, Master Ball en Japanse kaarten op actuele prijs.
+                            Berekent direct de scherpste Near Mint richtprijs voor de Nederlandse markt en linkt rechtstreeks naar NL aanbieders.
                         </p>
                     </div>
                 </div>
@@ -316,9 +316,25 @@
 
         <!-- Footer -->
         <footer class="pt-6 pb-2 text-center text-xs text-brand-textMuted font-semibold">
-            <p>BRIMI Precision Scanner v6.0 • Gebouwd voor verzamelaars</p>
+            <p>BRIMI Precision Scanner v6.1 • Gebouwd voor verzamelaars</p>
         </footer>
 
+    </div>
+
+    <!-- Strakke In-App Bewerk Modal (vervangt losse browser popups) -->
+    <div id="edit-modal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+        <div class="agency-card rounded-3xl p-5 w-full max-w-sm space-y-4 border border-brand-border shadow-2xl">
+            <h3 id="edit-modal-title" class="text-base font-extrabold text-white">Prijs aanpassen</h3>
+            <div id="edit-modal-fields" class="space-y-3"></div>
+            <div class="grid grid-cols-2 gap-2 pt-1">
+                <button id="edit-modal-cancel" type="button" class="py-2.5 rounded-full bg-brand-surface border border-brand-border text-xs font-bold text-brand-textMuted hover:text-white transition">
+                    Annuleren
+                </button>
+                <button id="edit-modal-save" type="button" class="py-2.5 rounded-full agency-glow-btn text-xs font-extrabold">
+                    Opslaan
+                </button>
+            </div>
+        </div>
     </div>
 
     <script>
@@ -524,8 +540,7 @@
 
         function renderResults(cards) {
             if (!Array.isArray(cards) || cards.length === 0) {
-                alert("Geen kaart herkend. Zorg dat de kaart goed verlicht in beeld ligt.");
-                resetScanner();
+                showError("Geen Kaart Herkend", "Zorg dat de kaart goed verlicht en scherp in beeld ligt.");
                 return;
             }
 
@@ -619,46 +634,10 @@
             const numLabel = card.setTotal ? `${card.number}/${card.setTotal}` : `${card.number}`;
             const headerCode = card.setCode ? `${card.setCode} ${numLabel}` : `#${numLabel}`;
 
-            // Stap 5: Twijfel-melding bij glans of lage leesbaarheid (< 0.85)
-            const lowConfidenceHTML = card.confidence < 0.85 ? `
-                <div class="bg-amber-500/10 border border-amber-500/30 rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2 text-[11px]">
-                    <span class="text-amber-300 font-semibold">
-                        <i class="fa-solid fa-eye text-amber-400 mr-1"></i>Glans gedetecteerd — check even nummer of variant:
-                    </span>
-                    <button onclick="editCardDetails(${card.id})" class="text-amber-300 underline font-extrabold shrink-0">
-                        Pas aan
-                    </button>
-                </div>
-            ` : '';
-
-            // Stap 5: 1-Tik Variant Knoppen voor niet-graded kaarten
-            let variantHTML = '';
-            if (!card.isGraded) {
-                const variants = [
-                    { key: 'Normal', label: card.normalPriceEUR ? `Normaal (€${card.normalPriceEUR.toFixed(2)})` : 'Normaal / Holo' },
-                    { key: 'Reverse Holo', label: card.reversePriceEUR ? `Reverse (€${card.reversePriceEUR.toFixed(2)})` : 'Reverse Holo' },
-                    { key: 'Master Ball', label: 'Master Ball / 1st' }
-                ];
-                const activeKey = (card.variant === 'Reverse Holo')
-                    ? 'Reverse Holo'
-                    : (['Master Ball', '1st Edition'].includes(card.variant) ? 'Master Ball' : 'Normal');
-
-                variantHTML = `
-                    <div class="space-y-1.5">
-                        <div class="flex items-center justify-between text-[11px] font-bold text-brand-textMuted px-1">
-                            <span>Uitvoering / Variant:</span>
-                            <span id="var-label-${card.id}" class="text-brand-cyan">${card.variant}</span>
-                        </div>
-                        <div class="grid grid-cols-3 gap-2">
-                            ${variants.map(v => `
-                                <button onclick="setVariant(${card.id}, '${v.key}')" id="var-btn-${card.id}-${v.key.replace(/\s+/g, '')}" class="py-2 px-1.5 rounded-xl text-[11px] font-extrabold transition truncate ${activeKey === v.key ? 'bg-brand-cyan text-black' : 'bg-brand-surface border border-brand-border text-brand-textMuted hover:text-white'}">
-                                    ${v.label}
-                                </button>
-                            `).join('')}
-                        </div>
-                    </div>
-                `;
-            }
+            // Alleen een subtiele badge tonen als het écht een bijzondere stempel/patroon is (geen verwarrende knoppenrij meer)
+            const specialVariantBadge = ['1st Edition', 'Master Ball', 'Reverse Holo'].includes(card.variant)
+                ? `<span class="text-[11px] font-bold text-brand-mint bg-brand-mint/10 border border-brand-mint/30 px-2 py-0.5 rounded-full">${card.variant}</span>`
+                : '';
 
             let conditionHTML = '';
             if (card.isGraded) {
@@ -712,24 +691,22 @@
                 ? "text-amber-400 bg-amber-500/10 border-amber-500/30"
                 : (card.isGraded ? "text-amber-400 bg-amber-500/10 border-amber-500/20" : "text-brand-mint bg-brand-mint/10 border-brand-mint/30");
 
-            const priceTitle = card.isGraded ? 'Slab Koers' : (isManual ? 'Prijs Invoeren' : 'NL Richtprijs');
+            const priceTitle = card.isGraded ? 'Slab Koers' : (isManual ? 'Prijs Invoeren' : 'NL Laagste Prijs');
             const priceDisplay = card.currentPrice > 0 
                 ? `€ ${card.currentPrice.toFixed(2)}`
                 : `Handmatig invoeren ✏️`;
 
             let subStatsHTML = '';
-            if (card.trendPriceEUR && card.trendPriceEUR !== card.currentPrice) {
-                subStatsHTML += `<span>Trend: <strong class="text-white font-bold">€ ${card.trendPriceEUR.toFixed(2)}</strong></span>`;
+            if (card.lowPriceEUR && Math.abs(card.lowPriceEUR - card.currentPrice) >= 0.15) {
+                subStatsHTML += `<span>EU Bodem: <strong class="text-white font-bold">€ ${card.lowPriceEUR.toFixed(2)}</strong></span>`;
             }
-            if (card.avg30EUR) {
+            if (card.trendPriceEUR && Math.abs(card.trendPriceEUR - card.currentPrice) >= 0.15) {
+                subStatsHTML += `<span>Trend: <strong class="text-white font-bold">€ ${card.trendPriceEUR.toFixed(2)}</strong></span>`;
+            } else if (card.avg30EUR) {
                 subStatsHTML += `<span>30d Gem: <strong class="text-white font-bold">€ ${card.avg30EUR.toFixed(2)}</strong></span>`;
-            } else if (card.lowPriceEUR && card.lowPriceEUR !== card.currentPrice) {
-                subStatsHTML += `<span>Bodem: <strong class="text-white font-bold">€ ${card.lowPriceEUR.toFixed(2)}</strong></span>`;
             }
 
             cardEl.innerHTML = `
-                ${lowConfidenceHTML}
-
                 <div class="flex items-start justify-between gap-3">
                     <div class="space-y-1">
                         <div class="flex flex-wrap items-center gap-1.5">
@@ -739,6 +716,7 @@
                             <span class="text-[11px] font-bold text-white/90 bg-brand-surface border border-brand-border px-2 py-0.5 rounded-full">
                                 ${flag} ${card.language}
                             </span>
+                            ${specialVariantBadge}
                             ${card.isGraded ? `
                             <span class="text-[11px] font-extrabold text-amber-300 bg-amber-500/10 border border-amber-500/30 px-2 py-0.5 rounded-full">
                                 <i class="fa-solid fa-gem text-[10px]"></i> ${card.gradingCompany} ${card.grade || ''}
@@ -774,7 +752,6 @@
                     </div>
                 </div>
 
-                ${variantHTML}
                 ${conditionHTML}
 
                 <div class="space-y-2 pt-1">
@@ -806,45 +783,24 @@
             cardsContainer.appendChild(cardEl);
         }
 
-        window.setVariant = function(cardId, variantKey) {
-            const card = currentCards.find(c => c.id === cardId);
-            if (!card) return;
+        function openEditModal(title, fieldsHtml, onSave) {
+            const modal = document.getElementById('edit-modal');
+            const titleEl = document.getElementById('edit-modal-title');
+            const fieldsEl = document.getElementById('edit-modal-fields');
+            const saveBtn = document.getElementById('edit-modal-save');
+            const cancelBtn = document.getElementById('edit-modal-cancel');
 
-            card.variant = variantKey;
-            const varLabel = document.getElementById(`var-label-${cardId}`);
-            if (varLabel) varLabel.textContent = variantKey;
+            titleEl.textContent = title;
+            fieldsEl.innerHTML = fieldsHtml;
+            modal.classList.remove('hidden');
 
-            // Pas direct de bekende Reverse of Normale Cardmarket-prijs toe indien beschikbaar
-            if (variantKey === 'Reverse Holo' && card.reversePriceEUR && card.reversePriceEUR > 0) {
-                card.basePriceNM = card.reversePriceEUR;
-                card.currentPrice = Math.round((card.basePriceNM * card.conditionFactor) * 100) / 100;
-            } else if (variantKey === 'Normal' && card.normalPriceEUR && card.normalPriceEUR > 0) {
-                card.basePriceNM = card.normalPriceEUR;
-                card.currentPrice = Math.round((card.basePriceNM * card.conditionFactor) * 100) / 100;
-            }
-
-            const priceEl = document.getElementById(`price-val-${cardId}`);
-            if (priceEl && card.currentPrice > 0) {
-                priceEl.textContent = `€ ${card.currentPrice.toFixed(2)}`;
-                priceEl.className = "text-base font-black text-brand-mint";
-            }
-
-            // Update directe Cardmarket link met juiste filter (bijv. &isReverseHolo=Y of Master Ball)
-            const marketLink = document.getElementById(`market-link-${cardId}`);
-            if (marketLink) {
-                card.marketUrl = buildCardmarketUrl(card);
-                marketLink.href = card.marketUrl;
-            }
-
-            ['Normal', 'ReverseHolo', 'MasterBall'].forEach(k => {
-                const btn = document.getElementById(`var-btn-${cardId}-${k}`);
-                if (!btn) return;
-                const matchKey = variantKey.replace(/\s+/g, '');
-                btn.className = (k === matchKey)
-                    ? "py-2 px-1.5 rounded-xl text-[11px] font-extrabold transition truncate bg-brand-cyan text-black"
-                    : "py-2 px-1.5 rounded-xl text-[11px] font-extrabold transition truncate bg-brand-surface border border-brand-border text-brand-textMuted hover:text-white";
-            });
-        };
+            const close = () => modal.classList.add('hidden');
+            cancelBtn.onclick = close;
+            saveBtn.onclick = () => {
+                onSave();
+                close();
+            };
+        }
 
         window.setCondition = function(cardId, conditionName, factor) {
             const card = currentCards.find(c => c.id === cardId);
@@ -880,27 +836,38 @@
             const card = currentCards.find(c => c.id === cardId);
             if (!card) return;
 
-            const newName = prompt("Kaartnaam aanpassen:", card.name);
-            if (newName !== null && newName.trim() !== "") {
-                card.name = newName.trim();
-            }
-            const newNum = prompt("Kaartnummer aanpassen (bijv. 116):", card.number);
-            if (newNum !== null && newNum.trim() !== "") {
-                card.number = newNum.trim();
-            }
+            openEditModal(
+                "Kaartgegevens aanpassen",
+                `
+                <div class="space-y-1">
+                    <label class="text-[11px] font-bold text-brand-textMuted">Kaartnaam</label>
+                    <input id="modal-input-name" type="text" value="${card.name.replace(/"/g, '&quot;')}" class="w-full px-3.5 py-2.5 rounded-xl bg-[#040812] border border-brand-border focus:border-brand-mint text-sm font-bold text-white outline-none">
+                </div>
+                <div class="space-y-1">
+                    <label class="text-[11px] font-bold text-brand-textMuted">Kaartnummer</label>
+                    <input id="modal-input-num" type="text" value="${card.number.replace(/"/g, '&quot;')}" class="w-full px-3.5 py-2.5 rounded-xl bg-[#040812] border border-brand-border focus:border-brand-mint text-sm font-bold text-white outline-none">
+                </div>
+                `,
+                () => {
+                    const newName = document.getElementById('modal-input-name').value.trim();
+                    const newNum = document.getElementById('modal-input-num').value.trim();
+                    if (newName) card.name = newName;
+                    if (newNum) card.number = newNum;
 
-            const titleEl = document.getElementById(`card-title-${cardId}`);
-            if (titleEl) titleEl.textContent = card.name;
+                    const titleEl = document.getElementById(`card-title-${cardId}`);
+                    if (titleEl) titleEl.textContent = card.name;
 
-            const badgeEl = document.getElementById(`code-badge-${cardId}`);
-            const numLabel = card.setTotal ? `${card.number}/${card.setTotal}` : `${card.number}`;
-            if (badgeEl) badgeEl.textContent = card.setCode ? `${card.setCode} ${numLabel}` : `#${numLabel}`;
+                    const badgeEl = document.getElementById(`code-badge-${cardId}`);
+                    const numLabel = card.setTotal ? `${card.number}/${card.setTotal}` : `${card.number}`;
+                    if (badgeEl) badgeEl.textContent = card.setCode ? `${card.setCode} ${numLabel}` : `#${numLabel}`;
 
-            const marketLink = document.getElementById(`market-link-${cardId}`);
-            if (marketLink) {
-                card.marketUrl = buildCardmarketUrl(card);
-                marketLink.href = card.marketUrl;
-            }
+                    const marketLink = document.getElementById(`market-link-${cardId}`);
+                    if (marketLink) {
+                        card.marketUrl = buildCardmarketUrl(card);
+                        marketLink.href = card.marketUrl;
+                    }
+                }
+            );
         };
 
         window.editCardPrice = function(cardId) {
@@ -908,19 +875,28 @@
             if (!card) return;
 
             const currentStr = card.currentPrice > 0 ? card.currentPrice.toFixed(2) : "";
-            const input = prompt(`Vul de vraagprijs in voor ${card.name}:`, currentStr);
-            if (input !== null) {
-                const cleaned = parseFloat(input.replace(',', '.'));
-                if (!isNaN(cleaned) && cleaned >= 0) {
-                    card.currentPrice = Math.round(cleaned * 100) / 100;
-                    card.basePriceNM = card.currentPrice;
-                    const priceEl = document.getElementById(`price-val-${cardId}`);
-                    if (priceEl) {
-                        priceEl.textContent = `€ ${card.currentPrice.toFixed(2)}`;
-                        priceEl.className = "text-base font-black text-brand-mint";
+            openEditModal(
+                `Vraagprijs voor ${card.name}`,
+                `
+                <div class="space-y-1">
+                    <label class="text-[11px] font-bold text-brand-textMuted">Bedrag in Euro (€)</label>
+                    <input id="modal-input-price" type="text" inputmode="decimal" placeholder="bijv. 4.50" value="${currentStr}" class="w-full px-3.5 py-2.5 rounded-xl bg-[#040812] border border-brand-border focus:border-brand-mint text-base font-black text-brand-mint outline-none">
+                </div>
+                `,
+                () => {
+                    const raw = document.getElementById('modal-input-price').value.replace(',', '.');
+                    const cleaned = parseFloat(raw);
+                    if (!isNaN(cleaned) && cleaned >= 0) {
+                        card.currentPrice = Math.round(cleaned * 100) / 100;
+                        card.basePriceNM = card.currentPrice;
+                        const priceEl = document.getElementById(`price-val-${cardId}`);
+                        if (priceEl) {
+                            priceEl.textContent = `€ ${card.currentPrice.toFixed(2)}`;
+                            priceEl.className = "text-base font-black text-brand-mint";
+                        }
                     }
                 }
-            }
+            );
         };
 
         window.copySingleCardText = function(cardId) {
